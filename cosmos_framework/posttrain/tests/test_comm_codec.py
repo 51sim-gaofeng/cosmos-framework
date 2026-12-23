@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
-"""Codec metadata/bulk seam (DESIGN §3.2/§3.4): tensor-bearing Trajectory fields are
+"""Codec metadata/bulk seam: tensor-bearing Trajectory fields are
 externalized to a producer BulkStore as BulkRefs (controller sees only metadata),
 then pulled back — zero-copy same-process (LocalStoreMover) or a fresh copy
 cross-process (LocalStoreMover(cross_process=True)). Pure CPU, no torch: a `_Blob`
@@ -104,9 +103,9 @@ def test_materialize_direct_is_zero_copy_and_consumes():
 
     out = materialize_payload(packed, LocalStoreMover())
     t = out[0].transitions[0]
-    assert t.action is action  # SAME object — zero-copy (§3.3)
+    assert t.action is action  # SAME object — zero-copy
     assert t.policy_info["prompt_ids"] is pid
-    assert len(store) == 0  # consume-once drained the store (§3.5)
+    assert len(store) == 0  # consume-once drained the store
     assert store.fetch_count == 2
 
 
@@ -139,7 +138,7 @@ def test_copy_transport_is_a_fresh_copy():
 
     out = materialize_payload(packed, LocalStoreMover(cross_process=True))
     t = out[0].transitions[0]
-    assert t.action is not action  # fresh copy, no aliasing (§3.5)
+    assert t.action is not action  # fresh copy, no aliasing
     assert t.action.nbytes == action.nbytes
 
 
@@ -166,7 +165,7 @@ def test_resolve_mover_same_process_is_local_store():
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_obsbundle_payload_packs_bulk_keeps_text_inline():
-    # multimodal prompts: text inline, image-like blob externalized (DESIGN §3.4)
+    # multimodal prompts: text inline, image-like blob externalized
     store = BulkStore()
     img = _Blob(5000)
     prompts = [ObsBundle(representations={"prompt": "1+2=", "image": img})]
@@ -428,7 +427,7 @@ def test_dataclass_field_round_trip():
 @pytest.mark.CPU
 def test_materialize_obs_deep_and_field_selective():
     # Pack recurses into container-valued representations; materialize_obs must resolve them for the
-    # selected key while leaving a non-selected bulk field as a lazy BulkRef (§3.4).
+    # selected key while leaving a non-selected bulk field as a lazy BulkRef.
     store = BulkStore()
     f0, f1, vid = _Blob(2000, "f0"), _Blob(2000, "f1"), _Blob(5000, "v")
     packed = pack_payload([ObsBundle(representations={"frames": [f0, f1], "video": vid})], store, threshold=0)
@@ -439,3 +438,109 @@ def test_materialize_obs_deep_and_field_selective():
     assert isinstance(out.representations["frames"], list)
     assert [x.tag for x in out.representations["frames"]] == ["f0", "f1"]  # deep-resolved
     assert isinstance(out.representations["video"], BulkRef)  # non-selected → still lazy
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_scalar_lists_round_trip_unchanged_and_mixed_lists_still_externalize():
+    """Per-token scalar lists take the walkers' fast path: copied, never externalized or aliased. A list
+    whose later element is bulk still descends, so that element is externalized as before."""
+    store = BulkStore()
+    ids, logprobs, blob = list(range(5000)), [-0.5 * i for i in range(5000)], _Blob(64)
+    traj = _traj(_Blob(2000), _Blob(3000))
+    info = traj.transitions[0].policy_info
+    info.update(completion_ids=ids, rollout_logprobs=logprobs, mixed=[1, 2.0, "x", None, blob], pair=(1, 2))
+
+    packed = pack_payload([traj], store, threshold=0)
+    out = packed[0].transitions[0].policy_info
+    assert out["completion_ids"] == ids and out["completion_ids"] is not ids
+    assert out["rollout_logprobs"] == logprobs and out["rollout_logprobs"] is not logprobs
+    assert out["pair"] == (1, 2) and type(out["pair"]) is tuple
+    assert out["mixed"][:4] == [1, 2.0, "x", None] and isinstance(out["mixed"][4], BulkRef)
+
+    back = materialize_payload(packed, LocalStoreMover(store))[0].transitions[0].policy_info
+    assert back["completion_ids"] == ids and back["rollout_logprobs"] == logprobs
+    assert back["mixed"][4] is blob
+
+
+class _IntList(list):
+    pass
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_scalar_fast_path_matches_the_element_wise_walk(monkeypatch):
+    """Packing and materializing with the fast path disabled (every list walked element by element, as
+    before) yields the same values, container types and externalized leaves as with it enabled."""
+    import numpy as np
+
+    from cosmos_framework.posttrain.comm import codec
+
+    def round_trip():
+        store = BulkStore()
+        blob = _Blob(64)
+        traj = _traj(_Blob(2000), list(range(300)))
+        traj.transitions[0].policy_info.update(
+            completion_ids=list(range(4000)),
+            rollout_logprobs=[-0.25 * i for i in range(4000)],
+            flags=(True, False, None),
+            empty=[],
+            nested=[[1, 2], [3.0, blob]],
+            numpy_scalars=[0.5, np.float64(1.5)],  # a numpy scalar is a bulk leaf, even after a plain float
+            named=_Pair(1, 2),
+            subclass=_IntList([1, 2, 3]),
+            mixed=["a", 1, blob],
+        )
+
+        def leaf_types(v):
+            if isinstance(v, (list, tuple)):
+                return type(v).__name__, [leaf_types(x) for x in v]
+            return type(v).__name__
+
+        packed = pack_payload([traj], store, threshold=0)
+        refs = {k: leaf_types(v) for k, v in packed[0].transitions[0].policy_info.items()}
+        back = materialize_payload(packed, LocalStoreMover(store))[0].transitions[0].policy_info
+        return refs, {
+            k: (v, type(v), [type(x) for x in v] if isinstance(v, (list, tuple)) else None) for k, v in back.items()
+        }
+
+    fast = round_trip()
+    monkeypatch.setattr(codec, "is_plain_scalar_sequence", lambda v: False)
+    slow = round_trip()
+    assert fast == slow
+    assert fast[0]["nested"] == ("list", [("list", ["int", "int"]), ("list", ["float", "BulkRef"])])
+    assert fast[0]["numpy_scalars"] == ("list", ["float", "BulkRef"])
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_bulk_refs_and_pool_leases_after_scalars_are_still_found(monkeypatch):
+    """The ref prefetch fold and the pool-lease scan skip plain scalar lists, yet still find a BulkRef or a
+    pool descriptor that follows scalars in a list or tuple, exactly as the element-wise walk does."""
+    from cosmos_framework.posttrain.comm import codec
+
+    # Not workers.data_pool.PoolSlice, which imports Ray: the codec recognizes a pool descriptor by class name and
+    # fields precisely so that it stays Ray-free, so a same-named dataclass is the real contract here.
+    @dataclass(frozen=True)
+    class PoolSlice:
+        owner_id: str
+        lease_id: str
+        page_id: int
+        page_ref: object = None
+        nbytes: int = 4
+
+    def scan():
+        store = BulkStore()
+        ref = store.put(_Blob(8), nbytes=8, dtype="")
+        first, second = PoolSlice("owner", "lease", 0), PoolSlice("owner", "lease", 1)
+        traj = _traj(_Blob(16), [0, 1])
+        traj.transitions[0].policy_info.update(
+            completion_ids=[1, 2, 3], refs=[1, 2.0, ref], pooled=("x", first), nested=[[0.5], [7, second]]
+        )
+        found = codec.collect_bulk_refs(traj)
+        leases = pack_payload(traj, store, threshold=10**9).pool_leases
+        return [r is ref for r in found], [s.page_id for s in leases]
+
+    fast = scan()
+    monkeypatch.setattr(codec, "is_plain_scalar_sequence", lambda v: False)
+    assert fast == scan() == ([True], [0, 1])

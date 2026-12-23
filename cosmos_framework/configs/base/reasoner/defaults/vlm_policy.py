@@ -5,12 +5,12 @@ from importlib.metadata import PackageNotFoundError, version
 
 from hydra.core.config_store import ConfigStore
 
-from cosmos_framework.configs.base.defaults.reasoner import VLMConfig
-from cosmos_framework.configs.base.reasoner.defaults.policy_config import PolicyConfig
+from cosmos_framework.configs.base.defaults.reasoner_policy import PolicyConfig
+from cosmos_framework.configs.base.defaults.reasoner_schema import VLMConfig
 
 # Each entry replaces cfg.model.config.policy via package="model.config.policy".
 # Sibling to the VFM vlm_config group at
-# cosmos_framework/configs/base/defaults/reasoner.py: that group binds VLMConfig
+# projects/cosmos3/cosmos3/configs/base/defaults/reasoner.py: that group binds VLMConfig
 # SKUs onto OmniMoTModelConfig.vlm_config; this group binds PolicyConfig SKUs
 # onto VLMModelConfig.policy. Both groups compose the same VLMConfig: VFM as
 # vlm_config: VLMConfig, VLM as policy.backbone: VLMConfig.
@@ -58,9 +58,6 @@ qwen3_vl_32b_instruct = PolicyConfig(backbone=VLMConfig(model_name="Qwen/Qwen3-V
 
 nemotron_nano_12b_v2_vl_bf16 = PolicyConfig(backbone=VLMConfig(model_name="nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16"))
 
-signemo_vl_2b = PolicyConfig(
-    backbone=VLMConfig(model_name="nvidia/NVIDIA-Nemotron-3-Dense-VL-2B-BF16-Alignment"), model_max_length=16000
-)
 
 # Cosmos3-Edge reasoner (Nemotron-2B-Dense-VL LM + SigLIP2 vision tower).
 # model_name is the public (ungated) omni release nvidia/Cosmos3-Edge,
@@ -188,12 +185,6 @@ def register_vlm_policy():
         package="model.config.policy",
         name="nemotron_nano_12b_v2_vl_bf16",
         node=nemotron_nano_12b_v2_vl_bf16,
-    )
-    cs.store(
-        group="vlm_policy",
-        package="model.config.policy",
-        name="signemo_vl_2b",
-        node=signemo_vl_2b,
     )
     cs.store(
         group="vlm_policy",

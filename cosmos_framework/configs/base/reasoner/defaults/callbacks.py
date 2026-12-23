@@ -9,28 +9,33 @@ from hydra.core.config_store import ConfigStore
 
 from cosmos_framework.callbacks.data_stats_writer import DataStatsWriterCallback
 from cosmos_framework.callbacks.dataloader_state import DataLoaderStateCallback
+
 from cosmos_framework.callbacks.grad_clip import GradClip
 from cosmos_framework.callbacks.hf_export import HFExportCallback
 from cosmos_framework.callbacks.iter_speed import IterSpeed
 from cosmos_framework.callbacks.learning_rate_logger import LearningRateLogger
 from cosmos_framework.callbacks.log_tensor_shape import LogTensorShapeCallback
-from cosmos_framework.callbacks.loss_spike_rollback import LossSpikeRollback
+from cosmos_framework.callbacks.low_precision import LowPrecisionCallback
 from cosmos_framework.callbacks.manual_gc import ManualGarbageCollection
+
+from cosmos_framework.callbacks.loss_spike_rollback import LossSpikeRollback
+from cosmos_framework.callbacks.ofu import OFUCallback
 from cosmos_framework.callbacks.param_count import ParamCount
 from cosmos_framework.callbacks.sampled_media_recorder import SampledMediaRecorder
 from cosmos_framework.callbacks.tokens_per_sec import VLMTokensPerSec
+from cosmos_framework.callbacks.wandb import WandBCallback
 from cosmos_framework.callbacks.wandb_log import WandbCallback as WandBCallbackMultiplier
 from cosmos_framework.callbacks.wandb_vis import VisualizationLoggingCallback
-from cosmos_framework.callbacks.workflow_status import WorkflowStatusCallback
 from cosmos_framework.configs.base.defaults.job_monitor import JOB_MONITOR_CALLBACKS
-from cosmos_framework.utils.callback import LowPrecisionCallback, WandBCallback
-from cosmos_framework.utils.lazy_config import PLACEHOLDER
-from cosmos_framework.utils.lazy_config import LazyCall as L
+from cosmos_framework.configs.core import PLACEHOLDER
+from cosmos_framework.configs.core import LazyCall as L
 
-# from cosmos_framework.utils.callback import NVTXCallback
+from cosmos_framework.callbacks.workflow_status import WorkflowStatusCallback
+
+# from imaginaire.utils.callback import NVTXCallback
 
 
-def register_callbacks():
+def register_callbacks() -> None:
     cs = ConfigStore.instance()
     BASIC_CALLBACKS = dict(
         iter_speed=L(IterSpeed)(  # does not use model or optimizer
@@ -67,7 +72,7 @@ def register_callbacks():
         sampled_media=L(SampledMediaRecorder)(
             enabled=False,
             output_uri=(
-                "${oc.env:IMAGINAIRE_OUTPUT_ROOT,/tmp/imaginaire4-output}/"
+                "${oc.env:IMAGINAIRE_OUTPUT_ROOT,/tmp/cosmos-framework-output}/"
                 "${job.project}/${job.group}/${job.name}/sampled_media.lance"
             ),
             creds_path=None,
@@ -76,6 +81,9 @@ def register_callbacks():
         data_stats_writer=L(DataStatsWriterCallback)(
             enabled="${data_setting.data_stats_writer_enabled}",
         ),
+        # Tensor-core OFU from GPM hardware counters (nvidia-smi dmon on global rank 0's node), as in generator training.
+        ofu=L(OFUCallback)(every_n="${trainer.logging_iter}"),
+
         # nvtx=L(NVTXCallback)(synchronize=True),
     )
 
@@ -97,6 +105,13 @@ def register_callbacks():
     )
 
     cs.store(group="callbacks", package="trainer.callbacks", name="basic_vlm", node=BASIC_CALLBACKS)
+    # Pack-plan batches carry pretokenized text and omit the multimodal throughput metadata.
+    cs.store(
+        group="callbacks",
+        package="trainer.callbacks",
+        name="basic_packed_text",
+        node={name: callback for name, callback in BASIC_CALLBACKS.items() if name != "vlm_tokens_per_sec"},
+    )
     cs.store(group="callbacks", package="trainer.callbacks", name="basic_log", node=LOG_CALLBACKS)
     cs.store(group="callbacks", package="trainer.callbacks", name="job_monitor", node=JOB_MONITOR_CALLBACKS)
 

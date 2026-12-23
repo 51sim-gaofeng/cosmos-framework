@@ -55,7 +55,10 @@ def sim_side_roots() -> tuple[str, ...]:
     a measured, enforced property -- which is the precondition for ever deleting the pin from
     ``docker/Dockerfile.behavior1k``.
     """
-    return ("cosmos_framework.posttrain.roles.env.sim_server",)
+    return (
+        "cosmos_framework.posttrain.roles.env.sim_server",
+        "cosmos_framework.posttrain.roles.env.sim_supervisor",
+    )
 
 
 #: The shared data contract. Zero-dependency by construction and imported by both halves of
@@ -65,7 +68,7 @@ SCHEMA = ("metrics", "trajectory")
 #: Backend modules the sim container needs, as ``embodied.`` submodule paths.
 #:
 #: ``policies.cosmos3`` is DELIBERATELY EXCLUDED and that exclusion is the point of the
-#: exercise: it is the only thing in ``embodied/`` that drags in the i4 policy stack, and it
+#: exercise: it is the only thing in ``embodied/`` that drags in the native policy stack, and it
 #: runs in the FRAMEWORK venv, on the other side of the seam. A surface that included it
 #: would put torch in the Isaac image and there would be nothing left to decouple.
 BACKENDS = ("sims.behavior1k", "sinks.null")

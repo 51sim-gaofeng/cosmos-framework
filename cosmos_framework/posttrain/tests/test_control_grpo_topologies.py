@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """End-to-end: the B.1 GRPO loop over real components, tiny model, local backend.
 
 Synthetic variance reward (by completion length parity) guarantees nonzero advantage
 so we exercise the full loop + a real optimizer step. This is a flow test, NOT a
-convergence test (DESIGN §12)."""
+convergence test."""
 
 from __future__ import annotations
 
@@ -50,7 +49,7 @@ G = 3
 def _setup():
     cfg = GPT2Config(n_layer=2, n_head=2, n_embd=32, vocab_size=50257, n_positions=64)
     model = GPT2LMHeadModel(cfg)
-    packer = init_data_packer("gpt2")  # rollout + objective shaping seam; owns the tokenizer (design 2026-07-28)
+    packer = init_data_packer("gpt2")  # rollout + objective shaping seam; owns the tokenizer
     opt = torch.optim.SGD(model.parameters(), lr=1.0)
     return {
         "data": ArithmeticEnv(seed=0, max_operand=9),
@@ -188,7 +187,7 @@ def _setup_rollout():
     """Build the rollout policy body: data env, rollout, reward model, replay buffer."""
     cfg = GPT2Config(n_layer=2, n_head=2, n_embd=32, vocab_size=50257, n_positions=64)
     model = GPT2LMHeadModel(cfg)
-    packer = init_data_packer("gpt2")  # rollout-side shaping seam; owns the tokenizer (design 2026-07-28)
+    packer = init_data_packer("gpt2")  # rollout-side shaping seam; owns the tokenizer
     return {
         "data": ArithmeticEnv(seed=0, max_operand=9),
         "rollout": _ProbeRollout(model, packer=packer, sampling={"do_sample": True, "max_new_tokens": 4}),
@@ -206,7 +205,7 @@ def _setup_trainer():
     """Build the trainer policy body: trainable model + optimizer."""
     cfg = GPT2Config(n_layer=2, n_head=2, n_embd=32, vocab_size=50257, n_positions=64)
     model = GPT2LMHeadModel(cfg)
-    packer = init_data_packer("gpt2")  # objective-side shaping seam (design 2026-07-28)
+    packer = init_data_packer("gpt2")  # objective-side shaping seam
     opt = torch.optim.SGD(model.parameters(), lr=1.0)
     return {"policy": _ProbeTrainer(model, make_objective(packer), opt)}
 
@@ -266,7 +265,7 @@ def test_grid_form_b_two_groups_runs_two_steps_cpu():
 # ---------------------------------------------------------------------------
 # Weight-sync exact-value proofs (opt-in weight_sync=True). Only the trainer is
 # seeded; the pre-sync inequality guards a vacuous pass. See comm/weight_transfer.py
-# and operator-provided multinode documentation.
+# and docs/howto/multinode.md.
 # ---------------------------------------------------------------------------
 
 
@@ -285,7 +284,7 @@ def _setup_trainer_cuda():
     return d
 
 
-# NOTE: role naming follows this package's convention — the ROLLOUT WG is "rollout" and the
+
 # TRAINER/learner WG is "policy" (matches _setup_rollout / _setup_trainer keys above).
 
 

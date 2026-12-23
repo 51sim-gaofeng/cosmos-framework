@@ -20,8 +20,9 @@ from torch.utils.data._utils.collate import default_collate
 
 from cosmos_framework.data.generator.dataflow.base import BatchCollator, RawItemProcessor
 from cosmos_framework.data.generator.local_datasets.reasoning_qa import apply_reasoning_chat_template
-from cosmos_framework.utils.generator.torchcodec_video import TorchCodecVideoReader
-from cosmos_framework.utils.reasoner.constant import IGNORE_INDEX, PROCESSOR_KEYS_TO_ADD
+from cosmos_framework.data.decoders.torchcodec_video import TorchCodecVideoReader
+from cosmos_framework.contracts.training import IGNORE_INDEX
+from cosmos_framework.data.reasoner.processors.constants import PROCESSOR_KEYS_TO_ADD
 
 
 class VLMProcessor(RawItemProcessor):
@@ -119,12 +120,12 @@ class VLMCollator(BatchCollator):
     meta (zeros — streaming source has no position)."""
 
     def collate(self, samples: list[dict]) -> dict:
-        # Parity with i4 custom_collate: skip if already collated.
+        # Parity with upstream custom_collate: skip if already collated.
         if samples and samples[0].get("collated"):
             return samples[0]
 
         # All four sequence tensors must be present and 1-D on every sample
-        # before padding/stacking (matches i4 custom_collate). A missing key
+        # before padding/stacking (matches upstream custom_collate). A missing key
         # here would otherwise fall through to default_collate as a ragged list.
         for key in ("input_ids", "token_mask", "attention_mask", "labels"):
             assert all(key in s and s[key].ndim == 1 for s in samples), (

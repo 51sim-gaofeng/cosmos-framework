@@ -4,7 +4,7 @@
 checkpoint/export round trip. Needs the gr00t venv, one GPU and a warm HF cache for the DROID checkpoint.
 
 `GR00T_DIT_SDPA_MODE=math` is set at import, before any CUDA work: without the deterministic DiT attention
-backend the official trainer cannot reproduce its own gradients (see `operator GR00T training documentation`)."""
+backend the official trainer cannot reproduce its own gradients (see `docs/guides/gr00t-training.md`)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ os.environ.setdefault("GR00T_DIT_SDPA_MODE", "math")
 
 pytest.importorskip("gr00t", reason="Isaac-GR00T is only installed in the gr00t venv")
 
-from cosmos_framework.utils.helper_test import RunIf  # noqa: E402
+from cosmos_framework.runtime.testing import RunIf  # noqa: E402
 from cosmos_framework.posttrain.configs.gr00t_n1d7_droid import make_model_config, make_optimizer_config  # noqa: E402
 from cosmos_framework.posttrain.tests.gr00t_train_parity_cli import TOLERANCES  # noqa: E402
 from cosmos_framework.posttrain.tests.helpers.parity_diff import evaluate  # noqa: E402

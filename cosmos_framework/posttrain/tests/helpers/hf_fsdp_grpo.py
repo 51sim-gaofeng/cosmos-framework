@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """Colocated shared-model GRPO over an FSDP2-sharded ``HFModel`` — test fixture.
 
-Builds the tier-3 shape (DESIGN §4.2): ONE ``ActorGroup`` whose ``setup`` constructs a single FSDP
+Builds the tier-3 shape: ONE ``ActorGroup`` whose ``setup`` constructs a single FSDP
 ``HFModel`` that the rollout and the trainer SHARE, so ``push_weights`` is the SharedRef no-op and
 the whole loop runs on a sharded model with no cross-mesh weight transfer. The same wiring binds on
 both backends — ``local`` (bodies in this process, mesh from the torchrun world) and ``ray`` (bodies
@@ -10,7 +10,7 @@ in a Ray actor grid, mesh injected via ``workers.ray.set_mesh`` and read by ``re
 
 No production entry emits this shape: ``entrypoints/grpo.py`` always builds two ActorGroups and only
 ever constructs a vLLM rollout. This fixture is therefore the only executable coverage of the shared
-model path, and it lives in ``tests/`` rather than in user-facing integration code for exactly that reason.
+model path, and it lives in ``tests/`` rather than in ``examples/`` for exactly that reason.
 
 PROMPTS are mirrored; the TRAINING BATCH is not. data/rm/replay are ``ranks=1``, so the registry
 rank-mirrors one ref to all K lanes and every lane rolls out identical prompts under an identical

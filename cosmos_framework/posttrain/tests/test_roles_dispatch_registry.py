@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-"""Per-(kind, method, param) dispatch registry (Task A3, DESIGN §2.1)."""
+"""Per-(kind, method, param) dispatch registry (Task A3)."""
 
 from __future__ import annotations
 
@@ -27,7 +27,10 @@ pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
 def test_dispatch_import_stays_torch_free() -> None:
     """Driver routing must not import the torch-backed trainer implementation."""
-    repo_root = Path(__file__).resolve().parents[4]
+    repo_root = next(
+        (p for p in Path(__file__).resolve().parents if (p / ".git").exists()),
+        Path(__file__).resolve().parents[4 if Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+    )
     code = (
         "import sys;"
         "import cosmos_framework.posttrain.roles.core.dispatch;"
@@ -47,12 +50,12 @@ def test_dispatch_import_stays_torch_free() -> None:
 def test_lookup_hit_returns_registered_sharded_spec():
     spec = lookup("trainer", "train", "batch")
     assert isinstance(spec, Sharded)
-    assert spec.reduce == "cosmos_framework.posttrain.roles.trainer.llm:concat_batches"
+    assert spec.reduce == "cosmos_framework.posttrain.workers.dispatch:concat_batches"
     assert DISPATCH[("trainer", "train", "batch")] is spec
 
 
 def test_lookup_hit_returns_registered_generate_split_spec():
-    # Task C2: generate/prompts is now registered (was None pre-C2, when split_prompts didn't exist).
+    # generate/prompts is now registered (was None before split_prompts existed).
     spec = lookup("rollout", "generate", "prompts")
     assert isinstance(spec, Sharded)
     assert spec.split == "cosmos_framework.posttrain.roles.env.dataset:split_prompts"
@@ -66,11 +69,14 @@ def test_nft_profile_overrides_generic_sharded_edges_with_exact_rank_contracts()
         ("reward", "score_with_provider_report", "trajectories"),
         ("buffer", "put_samples", "trajectories"),
         ("trainer", "train", "batch"),
+        ("trainer", "train_window", "batch"),
     }
     assert set(PROFILE_DISPATCH["nft"]) == expected
     for kind, method, param in expected:
         assert isinstance(lookup(kind, method, param, dispatch_profile="nft"), RankAligned)
     assert isinstance(lookup("trainer", "train", "batch"), Sharded), "GRPO default must stay unchanged"
+    assert lookup("trainer", "train_window", "batch") is None, "grouped windows are NFT-only"
+    assert bind_param_names("trainer", "train_window", (object(),), {}) == ["batch"]
 
 
 def test_unknown_dispatch_profile_fails_loudly() -> None:
@@ -89,7 +95,7 @@ def test_lookup_miss_returns_none():
     assert lookup("reward", "score", "trajectories") is None
     buffer_spec = lookup("buffer", "put_samples", "trajectories")
     assert isinstance(buffer_spec, Sharded)
-    assert buffer_spec.reduce == "cosmos_framework.posttrain.roles.trainer.llm:concat_batches"
+    assert buffer_spec.reduce == "cosmos_framework.posttrain.workers.dispatch:concat_batches"
 
 
 @pytest.mark.parametrize(

@@ -16,7 +16,7 @@ process boundary is a unix socket and a shared buffer, which is what the design 
 the envs can be isolated"*.
 
 **Import discipline is load-bearing here, not stylistic.** Everything this module reaches must be
-importable without Ray, torch, or the i4 policy stack -- that set is declared in
+importable without Ray, torch, or the native policy stack -- that set is declared in
 ``embodied/plugin_surface.py`` and enforced by ``tests/test_import_discipline.py``. A stray
 framework import would still WORK on a single-image deployment and would only fail once the
 images actually diverge, which is exactly the coupling being removed.
@@ -129,7 +129,7 @@ class _RemotePolicy:
             self._info = rollout_info_from(_expect(self._sock, "describe_reply")["info"])
         return self._info
 
-    def act(self, obs_batch: Sequence[Mapping[str, Any]], *, context: dict | None = None) -> list[np.ndarray]:
+    def act(self, obs_batch: Sequence[Mapping[str, Any]], *, context: dict | None = None) -> list[Any]:
         """One batched forward, through the shared buffer.
 
         Arrays go into the segment; anything else (``task_name``) rides in the JSON frame. That
@@ -162,7 +162,20 @@ class _RemotePolicy:
         # 32-step window it covers, and the act region is overwritten by the NEXT call -- so a
         # view here would silently become the following chunk partway through being consumed.
         # 2,944 B per chunk measured, so the copy is free; the bug it prevents is not.
-        return [np.array(chunks[str(i)]) for i in range(len(obs_batch))]
+        actions = [np.array(chunks[str(i)]) for i in range(len(obs_batch))]
+        policy_info = reply.get("policy_info")
+        if policy_info is None:
+            return actions
+        if (
+            not isinstance(policy_info, list)
+            or len(policy_info) != len(actions)
+            or any(info is not None and not isinstance(info, dict) for info in policy_info)
+        ):
+            raise WireError("act_reply policy_info must contain one mapping or null per action chunk")
+        return [
+            {"actions": action, "policy_info": info} if info is not None else action
+            for action, info in zip(actions, policy_info, strict=True)
+        ]
 
     def feedback(self, observations: Sequence[Mapping[str, Any]], *, context: dict) -> None:
         from cosmos_framework.posttrain.embodied.wire import observation_payload
@@ -366,7 +379,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("[sim] fault injector: disarmed (armed check, not silence)", flush=True)
 
     # THE EXECUTION-ENVIRONMENT RECEIPT. This process is the SLOW SIDE of the ~1.8x attach
-    # regression (SPEC 0.43), and 94-99% of the extra wall clock is inside its own stepping
+    # regression, and 94-99% of the extra wall clock is inside its own stepping
     # loop -- not boot, not bind, not scene load, and not the policy, whose diffusion sampler
     # matches across arms to 0.1-0.3%. The per-step code path is byte-identical in both modes
     # (`self._attach` is read at eight sites in `sim_gateway.py`, none of them in the hot loop),

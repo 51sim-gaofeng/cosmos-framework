@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Online Cosmos3 DiffusionNFT experiment registrations."""
 
 from __future__ import annotations
@@ -14,17 +13,12 @@ NFT_T2I_PUBLIC_HPSV3_LORA_720P_PROFILE = "t2i_hpsv3_lora_720p_public_v1"
 NFT_T2I_PUBLIC_TOY_4GPU_PROFILE = "t2i_toy_4gpu_public_v1"
 
 
-
-
 @dataclass(frozen=True)
 class NFTT2IRecipeContract:
     """Qualified source, model, execution, and continuation coordinates for T2I NFT."""
 
     profile: str = NFT_T2I_HPSV3_LORA_720P_PROFILE
-    base_checkpoint: str = (
-        "s3://<checkpoint-bucket>/cosmos3_vfm/cosmos3_ga_image_only/"
-        "cosmos3_ga_64bm32b_from_v2_image_only_v1p5_hq_distill/checkpoints/iter_000108000"
-    )
+    base_checkpoint: str = ""
     source_only_keys: tuple[str, ...] = (
         "llm2sound.weight",
         "llm2sound.bias",
@@ -92,12 +86,10 @@ class NFTT2IRecipeContract:
     rollout_seed_clock: str = "optimizer_step"
     use_system_prompt: bool = False
     tokenizer_type: str = "Qwen/Qwen3-VL-32B-Instruct"
-    vlm_json_file: str = "cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json"
+    vlm_json_file: str = "cosmos_framework/model/reasoner/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json"
     qk_norm_for_text: bool = True
     joint_attn_implementation: str = "two_way"
-    backbone_path: str = (
-        "s3://<checkpoint-bucket>/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos3-Reasoner-32B-Private/"
-    )
+    backbone_path: str = ""
 
 
 NFT_T2I_HPSV3_CONTRACT = NFTT2IRecipeContract()
@@ -115,7 +107,7 @@ NFT_T2I_PUBLIC_HPSV3_CONTRACT = replace(
         "llm2action.fc.weight",
     ),
     tokenizer_type="Qwen/Qwen3-VL-8B-Instruct",
-    vlm_json_file="cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json",
+    vlm_json_file="cosmos_framework/model/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json",
 )
 NFT_T2I_PUBLIC_TOY_4GPU_CONTRACT = replace(
     NFT_T2I_PUBLIC_HPSV3_CONTRACT,
@@ -135,3 +127,18 @@ NFT_T2I_PROFILES: Mapping[str, NFTT2IRecipeContract] = MappingProxyType(
         NFT_T2I_PUBLIC_TOY_4GPU_CONTRACT.profile: NFT_T2I_PUBLIC_TOY_4GPU_CONTRACT,
     }
 )
+
+
+def nft_8b_model_reference_recipe_overrides() -> dict[str, object]:
+    """Return intentional model overrides for the 8B reference-recipe adaptation.
+
+    The posttrain recipe inherits a midtraining model tree whose defaults are
+    intentionally different. The runnable native path keeps 93 decoded frames
+    (24 latent frames); the draft comparator alone owns the historical 29/8 shape.
+    """
+    return {
+        "rectified_flow_training_config": {"shift": 1},
+        "compile": {"enabled": False},
+        "diffusion_expert_config": {"max_vae_latent_side_after_patchify": 45},
+        "ema": {"enabled": True, "rate": 0.1, "iteration_shift": 0},
+    }

@@ -36,7 +36,7 @@ Wan2.2 VAE `.pth` file, available from `Wan-AI/Wan2.2-TI2V-5B`.
 The user supplies synchronized real RGB, rendered WSM, target-grounded per-view
 captions, and measured/HD-map LiDAR ranges. The loader does not produce WSM or
 invent measured targets. Camera keys retain the physical IDs in
-[`camera_attributes.py`](../cosmos_framework/data/generator/multiview/camera_attributes.py).
+[`camera_attributes.py`](../cosmos_framework/datasets/generator/multiview/camera_attributes.py).
 RGB and WSM use the same temporal selection and resize/center crop. LiDAR uses
 the matched 128×1808 projection, metric range, normalized measured intensity,
 and validity; HD-map controls use unit intensity on occupied rays.
@@ -49,7 +49,7 @@ For a new Auto bundle, create a JSONL index with one scene interval per row:
 
 Paths are relative to the index. Add the same three camera members for every
 selected view. Supply the prepared range-video format accepted by
-[`load_prepared_lidar_video_3ch`](../cosmos_framework/model/generator/tokenizers/lidar/preprocessing.py),
+[`load_prepared_lidar_video_3ch`](../cosmos_framework/data/tokenizer/lidar/preprocessing.py),
 not arbitrary images reshaped to the same dimensions. These are sparse sweep
 archives containing the source-frame-keyed row/column/range NPZ members and,
 for measured targets, intensity members; they are not single dense NPZ files.
@@ -162,11 +162,11 @@ These variables name complete iteration-root checkpoints, not model-only files.
 ## Shortened smoke and recovery
 
 For a concrete single-node starting point, use the
-[reference-scene short check](../.agents/skills/cosmos3-nano-transfer-auto/shared/reference-scene.md#short-training-check):
+[reference-scene short check](../.agents/skills/cosmos3-post-train-simulation-auto/references/training-bundle-and-short-check.md#short-training-check):
 four H200 GPUs, CP=2/FSDP=2, 21 aligned RGB frames and synchronous checkpointing.
 CP=4/FSDP=1 does not shard model/optimizer state. These short-check settings do
 not establish memory requirements for the full curriculum.
-See [checkpoint memory](../.agents/skills/cosmos3-nano-transfer-auto/shared/framework-runtime.md#checkpoint-memory)
+See [checkpoint memory](../.agents/skills/cosmos3-post-train-simulation-auto/references/runtime.md#checkpoint-memory)
 for host RAM and `/dev/shm` requirements before enabling async saves.
 
 Shorten **native** `trainer.max_iter` and `checkpoint.save_iter` overrides. Keep

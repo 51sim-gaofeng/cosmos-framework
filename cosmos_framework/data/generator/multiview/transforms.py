@@ -3,7 +3,7 @@
 
 """RGB/LiDAR data contracts and transforms; no dataset locations or remote catalog.
 
-Adapted from the corresponding i4 implementation.
+Adapted from the corresponding upstream implementation.
 """
 
 from __future__ import annotations
@@ -17,8 +17,8 @@ from typing import Any, Optional, TypeAlias
 import torch
 from einops import rearrange
 
-from cosmos_framework.data.generator.multiview.camera_geometry import SOURCE_FPS_KEY, SOURCE_GEOMETRY_KEY
-from cosmos_framework.data.generator.multiview.caption_format import (
+from cosmos_framework.datasets.generator.multiview.camera_geometry import SOURCE_FPS_KEY, SOURCE_GEOMETRY_KEY
+from cosmos_framework.datasets.generator.multiview.caption_format import (
     first_caption_paragraph,
     format_multiview_caption,
     format_separate_view_captions,
@@ -30,20 +30,20 @@ from cosmos_framework.data.generator.multiview.rig_sampler import (
     RandomCameraSampler,
     validate_camera_count_selection,
 )
-from cosmos_framework.data.imaginaire.webdataset.augmentors.augmentor import Augmentor
-from cosmos_framework.model.generator.tokenizers.lidar.preprocessing import (
+from cosmos_framework.data.augmentors.augmentor import Augmentor
+from cosmos_framework.data.tokenizer.lidar.preprocessing import (
     align_prepared_range_videos,
     load_prepared_lidar_video_3ch,
 )
-from cosmos_framework.model.generator.tokenizers.lidar.range_projection import (
+from cosmos_framework.data.tokenizer.lidar.range_projection import (
     LidarRangeProjectionConfig,
     transfer_range_projection,
 )
 from cosmos_framework.utils import log
-from cosmos_framework.utils.generator.data_utils import read_positive_int_metadata
-from cosmos_framework.utils.generator.multiview import slice_camera_major_frames
-from cosmos_framework.utils.generator.torchcodec_video import TorchCodecVideoReader
-from cosmos_framework.utils.generator.video_preprocess import resize_and_center_crop_tensor
+from cosmos_framework.data.generator.processors.data_utils import read_positive_int_metadata
+from cosmos_framework.data.generator.processors.multiview import slice_camera_major_frames
+from cosmos_framework.data.decoders.torchcodec_video import TorchCodecVideoReader
+from cosmos_framework.data.generator.processors.video_preprocess import resize_and_center_crop_tensor
 
 CameraKeyType: TypeAlias = str
 
@@ -214,7 +214,7 @@ class FilterMissingData(Augmentor):
 class UnpackMetas(Augmentor):
     """Unpack a single ``metas`` JSON list into per-camera meta dicts.
 
-    Used for the **transfer** MADS data where all camera metas are packed into
+    Used for the **transfer** multiview data where all camera metas are packed into
     a single ``metas`` key (a JSON list indexed by camera position).
     """
 
@@ -1086,7 +1086,7 @@ def _drop_sample(augmentor: Augmentor, reason: str, data: dict[str, Any]) -> Non
 
 
 class _ExtractRangeVideo(Augmentor):
-    """Decode one MADS nested rangemap tar over the sampled source-frame interval.
+    """Decode one nested rangemap tar over the sampled source-frame interval.
 
     Reads the interval from ``frame_indices`` and writes ``{prefix}_range`` plus
     the source-frame IDs actually found as ``{prefix}_frame_indices``; a clip
@@ -1275,7 +1275,7 @@ class DescribeLidarTargetClip(Augmentor):
 def _select_structured_caption_window(meta_dict: dict[str, Any]) -> dict[str, Any] | None:
     """Pick one ``caption_structured`` chunk and report its caption and frame bounds.
 
-    MADS v1 metas hold a chunk map keyed by chunk id, each entry carrying a
+    Multiview v1 metas hold a chunk map keyed by chunk id, each entry carrying a
     caption plus frame bounds. Chunks without both a caption and a start frame
     are unusable, so this returns ``None`` when none qualify.
     """
@@ -1465,7 +1465,7 @@ class LidarTransferToTrainingFormat(Augmentor):
         self.normalized_conditioning_config = _normalize_conditioning_config(conditioning_config)
 
     def __call__(self, data_dict: dict[str, Any]) -> dict[str, Any] | None:
-        from cosmos_framework.data.generator.sequence_packing import SequencePlan
+        from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 
         hdmap = data_dict.get("hdmap_range")
         lidar = data_dict.get("lidar_range")
@@ -1753,7 +1753,7 @@ class JointCamLidarToTrainingFormat(Augmentor):
         return _num_camera_views(data_dict)
 
     def __call__(self, data_dict: dict[str, Any]) -> dict[str, Any] | None:
-        from cosmos_framework.data.generator.sequence_packing import SequencePlan
+        from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 
         camera_target = data_dict.get("video")
         camera_control = data_dict.get(self.control_key)
@@ -2069,7 +2069,7 @@ class MultiviewTransferToTrainingFormat(Augmentor):
         self.normalized_conditioning_config = _normalize_conditioning_config(conditioning_config)
 
     def __call__(self, data_dict: dict) -> dict | None:
-        from cosmos_framework.data.generator.sequence_packing import SequencePlan
+        from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 
         control = data_dict.get(self.control_key)
         target = data_dict.get("video")

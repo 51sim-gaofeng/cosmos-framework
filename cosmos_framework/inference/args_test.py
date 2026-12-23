@@ -28,7 +28,7 @@ from cosmos_framework.inference.args import (
 from cosmos_framework.inference.common.config import structure_config
 
 if TYPE_CHECKING:
-    from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
+    from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
 
 _H100_MEMORY_BYTES = 80 * 1024**3
 # Reserved for future use (paired with the reserved memory-based `_get_dp_shard_size`
@@ -228,12 +228,16 @@ def test_checkpoints():
 )
 def test_distilled_checkpoint_uses_published_fixed_step_schedule(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     checkpoint_name: str,
     repository: str,
     revision: str,
     expected_resolution: str,
     expected_base_fps: int,
 ) -> None:
+    # The validator also reads the launcher environment, including on CPU workers.
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
     args = OmniSetupOverrides(
         checkpoint_path=checkpoint_name,
         output_dir=tmp_path / "outputs",
@@ -296,6 +300,37 @@ def test_diffusion_cache_max_consecutive_cached_round_trip(tmp_path: Path) -> No
     assert OmniSetupOverrides.model_validate(args.model_dump()).diffusion_cache_max_consecutive_cached == 3
 
 
+@pytest.mark.parametrize("cudnn_deterministic", [None, True, False])
+def test_cudnn_deterministic_round_trip(tmp_path: Path, cudnn_deterministic: bool | None) -> None:
+    overrides = OmniSetupOverrides(
+        checkpoint_path=DEFAULT_CHECKPOINT_NAME,
+        output_dir=tmp_path / "outputs",
+        cudnn_deterministic=cudnn_deterministic,
+    )
+
+    args = overrides.build_setup()
+
+    assert args.cudnn_deterministic is cudnn_deterministic
+    rebuilt = OmniSetupOverrides.model_validate(args.model_dump()).build_setup()
+    assert rebuilt.cudnn_deterministic is cudnn_deterministic
+
+
+def test_build_setup_normalizes_bracketed_experiment_overrides(tmp_path: Path) -> None:
+    from cosmos_framework.inference.common.args import ConfigOverrides
+
+    config_args = ConfigOverrides(experiment_overrides=["[a=b, c=d]"]).build_config()
+    assert config_args.experiment_overrides == ["a=b", "c=d"]
+
+    setup_args = OmniSetupOverrides(
+        checkpoint_path=DEFAULT_CHECKPOINT_NAME,
+        output_dir=tmp_path / "outputs",
+        experiment_overrides=["[model.config.max_action_dim=64, trainer.max_iter=10]"],
+    ).build_setup()
+    assert "model.config.max_action_dim=64" in setup_args.experiment_overrides
+    assert "trainer.max_iter=10" in setup_args.experiment_overrides
+    assert not any(item.startswith("[") for item in setup_args.experiment_overrides)
+
+
 def test_sample_args(tmp_path: Path):
     setup_args = OmniSetupOverrides(
         checkpoint_path=DEFAULT_CHECKPOINT_NAME,
@@ -317,9 +352,11 @@ def test_sample_args(tmp_path: Path):
     args = overrides.build_sample(model_config=model_dict.config)
 
     # Check idempotent
-    assert overrides.build_sample(model_config=model_dict.config) == args
+    # Compare the public fields: a built sample also records which fields were requested.
+    assert overrides.build_sample(model_config=model_dict.config).model_dump() == args.model_dump()
     overrides_dump = {k: v for k, v in args.model_dump().items() if k in OmniSampleOverrides.model_fields}
-    assert OmniSampleOverrides.model_validate(overrides_dump).build_sample(model_config=model_dict.config) == args
+    rebuilt = OmniSampleOverrides.model_validate(overrides_dump).build_sample(model_config=model_dict.config)
+    assert rebuilt.model_dump() == args.model_dump()
 
     text2image_args = OmniSampleOverrides(
         name="text2image",
@@ -535,7 +572,7 @@ def test_multiview_condition_vision_mode_comes_from_the_views(tmp_path: Path):
     its first frames live in multiview.views[].vision_path. The mode resolved to None,
     _get_multiview_condition_pixel_frames returned [None, ...], and the conditioning was dropped,
     so an image2video sample produced text2video output byte-identical to the t2v run with no
-    error anywhere (measured: parity job 2041279, all 11 views identical to the t2v run).
+    error anywhere (measured: all 11 views identical to the t2v run).
     """
     sample_meta = _multiview_sample_meta(tmp_path, with_vision=True)
 
@@ -551,18 +588,18 @@ def test_multiview_text2video_still_resolves_no_conditioning(tmp_path: Path):
     With no vision_path on any view, MultiviewOverrides.condition_vision_mode returns None --
     the same value the top-level property it replaced would have returned -- so the t2v path is
     unchanged. Verified empirically too: cosmos-framework t2v output is byte-identical before and
-    after this fix (11/11 views, parity jobs 2041278 and 2041490).
+    after this fix (11/11 views).
     """
     assert _multiview_sample_meta(tmp_path, with_vision=False).condition_vision_mode is None
 
 
-# --- camera defaults must track imaginaire4 -----------------------------------
+# --- camera defaults must track the upstream codebase -----------------------------------
 #
 # These three are a single coherent recipe, not independent knobs: global_asinh
-# requires translation_scale=1.0. imaginaire4 changed all three together in
+# requires translation_scale=1.0. The upstream codebase changed all three together in
 # 2b258f77340 ("Add production Lance camera stage-0 recipe"), and this repo kept the
 # previous values for a while afterwards. Nothing failed -- packages/cosmos3 is not
-# release-mapped, so an imaginaire4 change to it cannot propagate here, and a camera
+# release-mapped, so an upstream change to it cannot propagate here, and a camera
 # run that does not pass these flags silently produced a different rollout in each
 # runtime. Pin them so the next divergence is a failing test rather than a bad video.
 
@@ -573,13 +610,13 @@ _I4_CAMERA_DEFAULTS = {
 }
 
 
-def test_camera_defaults_match_imaginaire4() -> None:
+def test_camera_defaults_match_upstream() -> None:
     from cosmos_framework.inference.args import InteractiveDataArgs
 
     for field, expected in _I4_CAMERA_DEFAULTS.items():
         actual = InteractiveDataArgs.model_fields[field].default
         assert actual == expected, (
-            f"{field} is {actual!r} but imaginaire4 resolves {expected!r}; "
+            f"{field} is {actual!r} but upstream resolves {expected!r}; "
             "a camera run without this flag would diverge between the two runtimes"
         )
 
@@ -588,7 +625,7 @@ def test_unset_camera_overrides_fall_back_to_the_same_values(tmp_path: Path) -> 
     """The Overrides fallback must agree with the Args default.
 
     Two places encode the same recipe, so they can drift apart from each other as
-    well as from imaginaire4.
+    well as from the upstream codebase.
     """
     import types
 
@@ -625,7 +662,7 @@ def _caption_mode_transfer_overrides(tmp_path: Path, *, load_caption_from_data: 
 def test_caption_mode_withholds_the_generic_transfer_chunk_length(tmp_path: Path) -> None:
     """A caption run derives its chunk length from the span each caption describes.
 
-    The generic 93-frame transfer chunk must not stand in for it: the MADS captions cover 0-300,
+    The generic 93-frame transfer chunk must not stand in for it: the multiview captions cover 0-300,
     which derives to 297, so letting the default win generates less than a third of what the text
     covers -- with no error, and a well-formed video.
     """
@@ -663,7 +700,7 @@ def _mv_overrides(tmp_path: Path, *, per_view_captions: bool) -> dict:
 
 
 def test_each_camera_can_carry_its_own_caption_path(tmp_path: Path) -> None:
-    """The schema gap that made imaginaire4's shipped per-view inputs unloadable here.
+    """The schema gap that made the upstream codebase's shipped per-view inputs unloadable here.
 
     OverridesBase is extra="forbid", so caption_path on a view was a hard validation error rather
     than an ignored key -- 11 of them for an 11-camera rig.
@@ -843,6 +880,22 @@ def test_save_preview_defaults_off_and_is_resolved_on_build(tmp_path: Path) -> N
         OmniSampleOverrides(preview_crf=52)
 
 
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("quality", [1, 5, 10])
+def test_video_save_quality_accepts_encoder_range(quality: int) -> None:
+    assert OmniSampleOverrides(video_save_quality=quality).video_save_quality == quality
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("quality", [-1, 0, 11])
+def test_video_save_quality_rejects_values_the_encoder_cannot_take(quality: int) -> None:
+    # imageio-ffmpeg asserts 1 <= quality <= 10, so 0 used to fail only after a full generation.
+    with pytest.raises(pydantic.ValidationError):
+        OmniSampleOverrides(video_save_quality=quality)
+
+
 @pytest.mark.parametrize(
     ("overrides", "expected"),
     [
@@ -911,3 +964,76 @@ def test_sample_output_dir_rejects_a_symlink_out_of_the_root(tmp_path: Path) -> 
 
     with pytest.raises(ValueError, match="outside the requested output root"):
         sample_output_dir(root, "link")
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("camera_trajectory", ["w-30,rigth-20", "w-6l"])
+def test_a_malformed_camera_trajectory_fails_while_sample_args_are_built(camera_trajectory) -> None:
+    """Building every sample's arguments precedes generation, so a typo fails before any video is made."""
+    import types
+
+    from cosmos_framework.inference.args import InteractiveDataOverrides
+
+    overrides = InteractiveDataOverrides(camera_trajectory=camera_trajectory, autoregressive=True)
+    with pytest.raises(ValueError):
+        overrides._build_interactive_data(
+            model_config=types.SimpleNamespace(video_temporal_causal=True), sample_meta=types.SimpleNamespace()
+        )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_a_valid_camera_trajectory_still_builds() -> None:
+    import types
+
+    from cosmos_framework.inference.args import InteractiveDataOverrides
+
+    overrides = InteractiveDataOverrides(camera_trajectory="w-30,right-15,w-15", autoregressive=True)
+    overrides._build_interactive_data(
+        model_config=types.SimpleNamespace(video_temporal_causal=True), sample_meta=types.SimpleNamespace()
+    )
+    assert overrides.camera_trajectory == "w-30,right-15,w-15"
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("seed", [0, 2025, 2**32 - 1])
+def test_seed_accepts_the_range_every_sampler_takes(seed: int) -> None:
+    assert OmniSampleOverrides(seed=seed).seed == seed
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("seed", [-1, 2**32, 2**64])
+def test_seed_rejects_values_a_sampler_cannot_take(seed: int) -> None:
+    # NumPy's RandomState (bidirectional sampler) takes 0..2**32-1, and torch overflows at 2**64,
+    # so these used to fail only after the model had loaded.
+    with pytest.raises(pydantic.ValidationError):
+        OmniSampleOverrides(seed=seed)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_seed_plus_extra_outputs_must_stay_in_range(tmp_path: Path) -> None:
+    from cosmos_framework.inference.common.args import MAX_SEED, SampleArgs
+
+    fields = dict(output_dir=tmp_path, model="", extra={}, name="s", tensors_file=None, pickle_file=None)
+    assert SampleArgs(**fields, num_outputs=2, seed=MAX_SEED - 1).seed == MAX_SEED - 1
+    with pytest.raises(pydantic.ValidationError, match="per-output seeds up to"):
+        SampleArgs(**fields, num_outputs=2, seed=MAX_SEED)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_built_sample_rejects_extra_outputs_past_the_seed_range(tmp_path: Path) -> None:
+    from cosmos_framework.inference.common.args import MAX_SEED
+
+    setup_args = OmniSetupOverrides(
+        checkpoint_path=DEFAULT_CHECKPOINT_NAME, output_dir=tmp_path / "outputs"
+    ).build_setup()
+    model_dict = structure_config(setup_args.load_model_config_dict(), omegaconf.DictConfig)
+    overrides = OmniSampleOverrides(name="s", seed=MAX_SEED, num_outputs=2)
+    overrides.output_dir = tmp_path / "inputs"
+    with pytest.raises(pydantic.ValidationError, match="per-output seeds up to"):
+        overrides.build_sample(model_config=model_dict.config)

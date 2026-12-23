@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-"""GridBackend — one replicas×ranks _Host actor mesh per group (DESIGN §1.1/§4.2).
+"""GridBackend — one replicas×ranks _Host actor mesh per group.
 
 Per ActorGroup: R execution replicas, each with K worker ranks. Every WG method call fans out over
 its own resolved sub-shape and aligns arguments through an AlignPolicy. Compact execution-replica
@@ -9,18 +9,20 @@ K-rank Torch model world already reduced. The WG/Handle/loop contract is unchang
 
 Arg alignment: a CollectiveHandle arg is aligned per consumer (r, k) and the producer
 ObjectRef is forwarded into the actor nested in the args tuple; _Host.invoke resolves it
-actor-side (Ray does not auto-resolve refs nested in a container, only direct .remote()
+actor-side (Ray does not auto-resolve refs nested in a container, only direct.remote()
 args). So the controller forwards only the tiny ref — never the producer's metadata payload
-— and bulk still moves peer-to-peer at materialize (DESIGN §3.4/#7). The remaining efficiency
+— and bulk still moves peer-to-peer at materialize. The remaining efficiency
 hooks (async overlap, SQ/CQ engine, real IPC/UCX/NCCL backend) are §3.2 future work.
 
-AlignPolicy is §2.4 dispatch expressed at the mesh level (mesh→mesh rank↔rank mapping); this
+AlignPolicy is dispatch expressed at the mesh level (mesh→mesh rank↔rank mapping); this
 version only implements dp_aligned — locality/reshard/gather are left as hooks, to migrate to
 control/dispatch + edge(dispatch=) later.
 """
 
 from __future__ import annotations
 
+import functools
+import inspect
 import os
 import site
 import sys
@@ -31,7 +33,7 @@ from typing import Any, Callable
 
 def bundle_index(r: int, k: int, k_own: int) -> int:
     """Row-major flat bundle index of cell (r, k) within a group of rank width ``k_own``
-    (spec 2026-07-22 §4.2): ``global = r * k_own + k``. Cross-group cells with EQUAL flat index
+    : ``global = r * k_own + k``. Cross-group cells with EQUAL flat index
     share a bundle (⇒ share a GPU); different cells of the SAME group get distinct bundles. Pure —
     the extracted seam the bind (colocate.py) and spawn_grid below both flatten through. At equal
     shapes (``k_own == K_max``) this is bit-identical to the former ``r * K_max + k`` layout.
@@ -56,21 +58,22 @@ def dp_aligned(producer_shape: tuple, consumer_shape: tuple, meta: Any = None) -
     return {(r, k): [(r if r < rp else 0, k if k < kp else 0)] for r in range(rc) for k in range(kc)}
 
 
+
 # TODO(Option B — NCCL-broadcast align for large bulk): dp_aligned makes a low-rank producer
 # feed a high-rank SPMD consumer by having EVERY consumer rank independently pull producer (r,0)
 # (N object-store pulls of the same payload — fine for text/small metadata, wasteful for a big
-# multimodal obs, §3.4). This still applies to edges that keep dp_aligned's mirror-on-rank-axis
+# multimodal obs). This still applies to edges that keep dp_aligned's mirror-on-rank-axis
 # shape (e.g. a same-shape identity/Mirror edge with no per-rank selection); it no longer applies
-# to the `("trainer", "train", "batch")` edge, which as of Task 8 carries a `select`
+# to the `("trainer", "train", "batch")` edge, which now carries a `select`
 # (`workers/dispatch.py:select_chunk`) and materializes only THIS rank's kept share at
 # `workers/ray.py:_resolve_dispatched`, not the full mirrored producer payload — so there is
 # nothing left to broadcast on that specific edge. Add a `bcast_aligned` variant that still maps
 # every consumer (r,k) ← producer (r,0) (so all ranks enter the consumer collective) but TAGS the
 # edge so the bulk is delivered by an intra-replica NCCL broadcast (rank0 pulls once, broadcasts
 # to its replica's ranks 1..K-1 over the per-replica group formed in spawn_grid Pass 2) instead of
-# N pulls. The metadata ref still goes to all ranks (tiny); only the bulk tensors ride the
+# N pulls. Ordinary multi-microstep batches route independently addressable metadata slices; only bulk tensors ride the
 # broadcast. Inject via GridBackend(align=bcast_aligned); the broadcast itself lands in
-# materialize_payload (see the TODO in comm/codec.py + workers/ray.py:_Host.invoke).
+# materialize_payload (see the
 AlignPolicy = Callable[[tuple, tuple, Any], dict]
 
 # ray (and the @ray.remote-decorated .replica module) are imported lazily inside the
@@ -79,18 +82,55 @@ AlignPolicy = Callable[[tuple, tuple, Any], dict]
 # torch-free at import (Global Constraints), so module-level import is safe here too.
 from cosmos_framework.posttrain.roles.core import dispatch as registry  # noqa: E402
 from cosmos_framework.posttrain.workers import dispatch as routing  # noqa: E402
+from cosmos_framework.posttrain.workers.plan import PerCell, RefList  # noqa: E402
 from cosmos_framework.posttrain.workers.worker_group import (  # noqa: E402
     CollectiveHandle,
     Dispatched,
+    GridCellCall,
     Handle,
     LocalPeerRef,
     Mirror,
+    Placement,
     RankAligned,
+    ReplicaLanes,
     Scatter,
     Sharded,
     WorkerGroup,
     take_control_kwargs,
+    take_placement_kwargs,
 )
+
+
+@functools.cache
+def _declared_params(ref: str) -> frozenset[str] | None:
+    """Keyword parameters a ``Partition.fn`` declares beyond ``items``/``dp_world``; None if it takes ``**kwargs``.
+
+    A ``**kwargs`` partition fn receives every selection kwarg (minus ``routing_params``), so position
+    kwargs such as ``mini``/``micro`` join the cache key and each step computes its own partition instead
+    of sharing one per batch. Declare the parameters the fn consumes to keep one partition per batch.
+    """
+    # The first parameter is the batch itself.
+    params = list(inspect.signature(registry.resolve_fn(ref)).parameters.values())[1:]
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+        return None
+    return frozenset(
+        p.name for p in params if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    ) - {"dp_world"}
+
+
+def _declared_kwargs(ref: str, kw: dict[str, Any]) -> dict[str, Any]:
+    """The subset of ``kw`` that ``Partition.fn`` ``ref`` declares (position kwargs such as the slot's stay out)."""
+    names = _declared_params(ref)
+    return dict(kw) if names is None else {k: v for k, v in kw.items() if k in names}
+
+
+def _hashable(key: tuple) -> bool:
+    """Whether ``key`` can index ``CollectiveHandle.partition_slices``."""
+    try:
+        hash(key)
+    except TypeError:
+        return False
+    return True
 
 
 def _kill_grid(ray_module: Any, grid: dict[tuple[int, int], tuple[str, Any]]) -> None:
@@ -162,7 +202,7 @@ def spawn_grid(
     init_dist: bool | None = None,
     host_slot: str | None = None,
     host_prefix: str = HOST_TAG_PREFIX,
-    cells_per_host: int = 1,
+    cells_per_host: int | tuple[int, ...] = 1,
     host_single_thread: bool = False,
     env_vars: Mapping[str, str] | None = None,
     dist_backend: str | None = None,
@@ -172,6 +212,8 @@ def spawn_grid(
     enable_tensor_transport: bool = False,
     data_pool_config: dict[str, int] | None = None,
     expose_peer_gpus: bool = False,
+    context_parallel: int = 1,
+    data_plane: str = "bulk_store",
 ) -> dict:
     """Spawn R×K _Host actors addressed by (replica, rank), each running the same
     no-arg setup(). Each actor is assigned a globally unique store_id
@@ -232,6 +274,7 @@ def spawn_grid(
         expose_peer_gpus: show every actor its node's other GPUs, its own first, before anything
             initializes CUDA in it (`_HostImpl.expose_peer_gpus`); for engines whose custom
             all-reduce maps tensor-parallel peers' memory.
+        context_parallel: the model's context-parallel degree, overlaying ``model_parallelism``.
 
     Returns:
         ``{(r, k): (store_id, actor)}`` for every spawned cell.
@@ -244,6 +287,13 @@ def spawn_grid(
     if dist_scope not in ("replica", "grid"):
         raise ValueError(f"dist_scope={dist_scope!r}: expected 'replica' or 'grid'")
 
+    from cosmos_framework.posttrain.control.placement.host_affinity import host_capacities
+
+    host_ids = (
+        [pod for pod, count in enumerate(host_capacities(replicas * ranks, cells_per_host)) for _ in range(count)]
+        if host_slot is not None
+        else []
+    )
     pythonpath = _actor_pythonpath(env_vars)
     actor_env = dict(env_vars or {})
     actor_env["PYTHONPATH"] = os.pathsep.join(pythonpath)
@@ -270,7 +320,7 @@ def spawn_grid(
                 # DeviceGroup grids by CUDA UUID. ``cells_per_host`` maps the flat actor index to the
                 # pod-level resource.
                 global_idx = bundle_index(r, k, k_stride or ranks)
-                opts["resources"] = {host_slot: 1, f"{host_prefix}{global_idx // cells_per_host}": 1}
+                opts["resources"] = {host_slot: 1, f"{host_prefix}{host_ids[global_idx]}": 1}
             elif pgs and k_stride is not None and bundles_per_pg:
                 global_idx = bundle_index(r, k, k_stride)
                 pg = pgs[global_idx // bundles_per_pg]
@@ -353,6 +403,8 @@ def spawn_grid(
                 dist_scope=dist_scope,
                 model_parallelism=model_parallelism,
                 data_pool_config=data_pool_config,
+                context_parallel=context_parallel,
+                data_plane=data_plane,
             )
         except BaseException:  # noqa: BLE001 -- direct callers also get resource rollback
             _kill_grid(ray, grid)
@@ -417,8 +469,12 @@ def setup_grid(
     model_parallelism: tuple[int, int] | None = None,
     expected_names: tuple[str, ...] | None = None,
     data_pool_config: dict[str, int] | None = None,
-) -> None:
-    """Build every body after actors/rendezvous and any pre-model transport probes exist."""
+    context_parallel: int = 1,
+    check_train_layout: bool = False,
+    data_plane: str = "bulk_store",
+    dp_coords_out: dict[tuple[int, int], tuple[int, int]] | None = None,
+) -> bool:
+    """Build the bodies and, when requested, check the trainer's DP layout against its placement."""
     import ray
 
     # Build concurrently across ALL cells: a body whose setup runs a collective (for example vLLM
@@ -439,23 +495,33 @@ def setup_grid(
             rank,
             model_parallelism,
             data_pool_config,
+            context_parallel=context_parallel,
+            report_dp_coords=check_train_layout,
+            data_plane=data_plane,
         )
         for replica, rank in cells
     ]
     label = grid[cells[0]][0].rsplit("_r", 1)[0] if cells else "grid"
-    built_names = _await_setup(ray, refs, cells, label, hosts)
-    if expected_names is not None:
-        expected = set(expected_names)
-        for cell, names in zip(cells, built_names, strict=True):
-            if set(names) != expected:
-                raise RuntimeError(
-                    f"ActorGroup setup at cell {cell} returned bodies {sorted(names)}, "
-                    f"expected exactly {sorted(expected)}"
-                )
+    results = _await_setup(ray, refs, cells, label, hosts)
+    expected = set(expected_names) if expected_names is not None else None
+    layout_matches = True
+    for cell, result in zip(cells, results, strict=True):
+        names = result
+        if check_train_layout:
+            names, actual_dp = result
+            if dp_coords_out is not None:
+                dp_coords_out[cell] = (int(actual_dp[0]), int(actual_dp[1]))
+            if actual_dp != (cell[1] // context_parallel, ranks // context_parallel):
+                layout_matches = False
+        if expected is not None and set(names) != expected:
+            raise RuntimeError(
+                f"ActorGroup setup at cell {cell} returned bodies {sorted(names)}, expected exactly {sorted(expected)}"
+            )
+    return layout_matches
 
 
 class GridBackend:
-    """WorkerGroup backend: one replicas×ranks _Host actor mesh per group (DESIGN §1.1/§4.2).
+    """WorkerGroup backend: one replicas×ranks _Host actor mesh per group.
 
     Each WG dispatches over its OWN placement-resolved ``(replicas, ranks)`` sub-shape, not the physical
     mesh: ``wg_shapes[wg_name]`` (registered at bind). So in one shared mesh a rollout WG at
@@ -463,11 +529,11 @@ class GridBackend:
     cell — no redundant execution, no reliance on determinism. Unregistered WGs fall back to
     the mesh shape (direct-construction tests).
 
-    Args (positional and keyword) are aligned per consumer actor via the AlignPolicy (§2.4)
+    Args (positional and keyword) are aligned per consumer actor via the AlignPolicy
     over the two WGs' OWN shapes (producer shape → consumer shape): a ``CollectiveHandle``
-    forwards the aligned producer ObjectRef (controller routes metadata only, §3.4/#7); a peer
+    forwards the aligned producer ObjectRef (controller routes metadata only); a peer
     ``WorkerGroup`` becomes a Ray-free ``PeerClient`` to the aligned producer cell (inline
-    outbound calls, §1.2 (b)); a ``Scatter`` gives each cell its ``seq[r]`` slice. ``dp_aligned``
+    outbound calls); a ``Scatter`` gives each cell its ``seq[r]`` slice. ``dp_aligned``
     clamp-to-0 broadcasts low→high (every consumer rank ← producer (r, 0)) and gathers high→low
     (consumer (r, 0) ← producer (r, 0)) by construction.
 
@@ -491,40 +557,59 @@ class GridBackend:
         weight_routes: dict | None = None,
         weight_broadcast_enabled: bool = False,
         peers: dict | None = None,
+        process_isolated: bool = False,
+        wg_context_parallel: dict[str, int] | None = None,
+        train_layout_matches: bool = True,
+        data_plane: str = "bulk_store",
+        dp_coords: dict[tuple[int, int], tuple[int, int]] | None = None,
     ) -> None:
         """Bind an actor mesh (from ``spawn_grid``) as a WorkerGroup backend.
 
         Args:
             grid: ``{(r, k): (store_id, actor)}`` from ``spawn_grid``; only the actors are retained.
             shape: ``(R, K)`` physical mesh shape (union of the group's WG sub-shapes).
-            align: ``AlignPolicy`` mapping producer↔consumer cells (§2.4); default ``dp_aligned``.
+            align: ``AlignPolicy`` mapping producer↔consumer cells; default ``dp_aligned``.
             dp_methods: method names reduced over replica leads instead of returning a ``CollectiveHandle``.
             dp_reduce_op: ``"mean"`` for typed execution-replica contributions, ``"identical"``
                 when the body's Torch model world already reduced the report, or ``"replica0"``
                 for a lower-level diagnostic backend.
             wg_shapes: ``{wg_name: (R, K)}`` per-WG resolved sub-shape; unregistered ⇒ fall back to ``shape``.
             weight_routes: weight-edge overrides consulted only for the gated weight-sync peer edge
-                in ``_align_one``. On a POLICY backend (producer-driven ``push_weights``, design
-                2026-07-27 §2), this is one total flat-actor map from every policy cell to zero or
+                in ``_align_one``. On a POLICY backend (producer-driven ``push_weights``),
+                this is one total flat-actor map from every policy cell to zero or
                 more rollout cells. None ⇒ symmetric ``dp_aligned`` peer edge.
             weight_broadcast_enabled: whether the rollout WG uses the optional post-P2R replica
                 broadcast. This is driver-visible mode state; communicators remain actor-local.
             peers: bind-time ``{store_id: actor}`` connection registry. Direct construction defaults
                 to this grid's actors.
+            process_isolated: whether this ActorGroup contains exactly one WorkerGroup. Python GC
+                is process-global, so shared actors cannot provide WG-scoped GC control.
+            wg_context_parallel: ``{wg_name: cp}`` per-WG context-parallel degree; unregistered ⇒ 1.
+                The ``cp`` adjacent rank lanes of one CP group consume and produce the same shard.
+            train_layout_matches: whether trainer DP coordinates agree with the rank-slice placement.
         """
         from cosmos_framework.posttrain.workers.replica import Communicator
 
         self.actors = {rk: host for rk, (_sid, host) in grid.items()}  # (r, k) -> actor
+        self.supports_manual_gc: bool = process_isolated
         self._peers = dict(peers) if peers is not None else {sid: host for sid, host in grid.values()}
         self.shape = shape  # (R, K) physical mesh (union of the group's WG sub-shapes)
         self.align = align
         self.dp_methods = set(dp_methods)
         if dp_reduce_op not in ("mean", "identical", "replica0"):
             raise ValueError(f"unsupported grid DP reduction {dp_reduce_op!r}")
+        if data_plane not in ("bulk_store", "ray_nixl_pool", "driver_planned"):
+            raise ValueError(
+                f"data_plane must be 'bulk_store', 'ray_nixl_pool', or 'driver_planned', got {data_plane!r}"
+            )
         self.dp_reduce_op = dp_reduce_op
+        self.data_plane = data_plane
+        self.dp_coords = dict(dp_coords) if dp_coords else None
+        self.train_layout_matches = train_layout_matches
         # Per-WG resolved sub-shape {wg_name: (R, K)}; a WG dispatches only over its own cells.
         # Unregistered ⇒ fall back to the mesh shape (backward compat for direct construction).
         self.wg_shapes = dict(wg_shapes or {})
+        self.wg_context_parallel = dict(wg_context_parallel or {})
         # Weight-edge routing overrides, shipped by colocate.py at bind. Asymmetric shapes carry one
         # total flat-actor target map, including explicit idle routes. Consulted ONLY for the gated
         # weight edge in ``_align_one``; None (every other group / symmetric bind) ⇒ the peer edge
@@ -534,10 +619,28 @@ class GridBackend:
             raise TypeError(f"weight_broadcast_enabled must be bool, got {weight_broadcast_enabled!r}")
         self.weight_broadcast_enabled = weight_broadcast_enabled
         R, _K = shape
-        # Per-replica rank-0 actor list = inter-replica Communicator endpoints (§1.1).
-        # TODO(v1+, §1.1): real peer-to-peer NCCL/gloo collective inside the step;
+        # Per-replica rank-0 actor list = inter-replica Communicator endpoints.
+        # TODO(v1+): real peer-to-peer NCCL/gloo collective inside the step;
+
         # currently driver-coordinated gather→reduce (same as ReplicaBackend.Communicator).
         self.comm = Communicator([self.actors[(r, 0)] for r in range(R)])
+
+    def set_manual_gc(self, wg_name: str, enabled: bool, generation: int) -> Handle:
+        """Use the group's actor mesh, not its connection registry (which includes rollout peers)."""
+        import ray
+
+        replicas, ranks = self.wg_shapes.get(wg_name, self.shape)
+        refs = [
+            self.actors[(r, k)].set_manual_gc.remote(enabled, generation) for r in range(replicas) for k in range(ranks)
+        ]
+        return Handle(ref=refs, getter=ray.get)
+
+    def collect_garbage(self, wg_name: str, generation: int) -> Handle:
+        import ray
+
+        replicas, ranks = self.wg_shapes.get(wg_name, self.shape)
+        refs = [self.actors[(r, k)].collect_garbage.remote(generation) for r in range(replicas) for k in range(ranks)]
+        return Handle(ref=refs, getter=ray.get)
 
     def _dispatch_from_spec(
         self,
@@ -546,16 +649,23 @@ class GridBackend:
         r: int,
         consumer_shape: tuple,
         *,
+        consumer_k: int = 0,
         kind: str | None,
         method: str | None,
         param: str | None,
         select_kw: dict | None = None,
+        consumer_context_parallel: int = 1,
     ) -> Dispatched:
         """Build a ``Dispatched`` from a ``Sharded``/``Mirror`` spec applied to producer
-        ``handle`` for consumer replica ``r`` (DESIGN §2.2/§2.3, Task A4). Units are the
+        ``handle`` for consumer replica ``r``. Units are the
         producer's OWN resolved sub-shape — ``handle.shape`` is already that sub-shape (set
         in ``submit`` from ``wg_shapes``, mirroring the ``WorkerGroup`` branch of
-        ``_align_one`` below), flattened row-major (``flat_units``).
+        ``_align_one`` below), flattened row-major (``flat_units``). A rank-partitioned producer
+        with context parallelism repeats each shard across its CP group's lanes, so only the
+        group's first lane is a unit; the other lanes must have dropped their bulk at egress
+        (``submit``), or nothing would ever release it. The consumer still awaits those lanes'
+        results (``Dispatched.completions``), so a follower that fails after its role method
+        returned fails the consumer rather than going unobserved.
 
         Args:
             spec: the ``Sharded``/``Mirror`` routing spec (call-site marker or registry entry).
@@ -565,11 +675,12 @@ class GridBackend:
             kind: producer role / registry ``kind`` (used in error messages).
             method: method name (used in error messages).
             param: parameter name (used in error messages).
-            select_kw: resolved ingress-selection kwargs (spec 2026-08-12 §3.4; from
-                ``take_control_kwargs`` in ``_actor_args``), carried onto the returned
+            select_kw: resolved ingress-selection kwargs, carried onto the returned
                 ``Dispatched`` alongside ``spec.select`` so the actor can apply it once it
-                materializes (Task 8). ``None`` ⇒ no selection — carried through as
+                materializes. ``None`` ⇒ no selection — carried through as
                 ``Dispatched(select=None, select_kw=None)``, inert.
+            consumer_context_parallel: the consumer WG's context-parallel degree. Its CP group
+                selects one shard, so every member reads each selected ref.
 
         Returns:
             A ``Dispatched`` wire descriptor routing producer units onto consumer replica ``r``.
@@ -581,6 +692,17 @@ class GridBackend:
             )
         pshape = handle.shape
         units = routing.flat_units(pshape)
+        producer_context_parallel = int(getattr(handle, "context_parallel", 1))
+        leaders_only = isinstance(spec, Sharded) and spec.rank_partitioned and producer_context_parallel > 1
+        if leaders_only:
+            if not handle.follower_bulk_retired:
+                raise ValueError(
+                    f"rank-partitioned edge (kind={kind!r}, method={method!r}, param={param!r}) reads one lane "
+                    f"per context-parallel group of {producer_context_parallel}, but its producer kept bulk on the "
+                    "other lanes, which no reader would ever pull or release; declare the producing method in "
+                    "roles/core/dispatch.py CONTEXT_PARALLEL_SHARD_OUTPUTS"
+                )
+            units = [(unit_r, unit_k) for unit_r, unit_k in units if unit_k % producer_context_parallel == 0]
         P = len(units)
         Rc, Kc = consumer_shape
         _Rp, Kp = pshape
@@ -594,8 +716,8 @@ class GridBackend:
                     f"reduce= and split=; a Sharded edge carries at most one (reduce for P>R_c fan-in, "
                     f"split for R_c>P fan-out) — declare exactly one"
                 )
-            # Fail loud on a MULTI-RANK SPMD producer behind a Sharded edge BEFORE routing (spec
-            # 2026-07-22 §2.2). ``flat_units`` counts every producer cell as a unit, but a K_p>1 SPMD
+            # Fail loud on a MULTI-RANK SPMD producer behind a Sharded edge BEFORE routing.
+            # ``flat_units`` counts every producer cell as a unit, but a K_p>1 SPMD
             # producer's rank lanes are MIRRORS of one another — so it contributes K_p duplicate units.
             # The old-canonical uniform shape then either silently K-folds the training batch through
             # the registered reduce (loss corruption, NO error) or raises a misdirected "reduce=
@@ -607,7 +729,7 @@ class GridBackend:
                     f"counting them as {P} units double-counts each replica's output (silently K-folds "
                     f"the registered reduce, corrupting the training batch, or misfires a 'reduce= "
                     f"required'). Declare the SPMD helper at ranks=1 so its mirrored outputs are not "
-                    f"double-counted as units — spec 2026-07-22 §2.2"
+                    f"double-counted as units"
                 )
         if isinstance(spec, Mirror):
             if P != 1:
@@ -618,7 +740,9 @@ class GridBackend:
             ref = handle.ref_at(*units[0])
             return Dispatched(refs=[ref], op="one", fn=None, index=0, n=1, readers=Rc * Kc)
         op, n = routing.route_sharded(P, Rc)
-        refs = [handle.ref_at(*units[u]) for u in routing.units_for_replica(op, n, P, r)]
+        selected = [units[u] for u in routing.units_for_replica(op, n, P, r)]
+        refs = [handle.ref_at(*unit) for unit in selected]
+        completions = [ref for unit in selected for ref in handle.follower_refs(*unit)] if leaders_only else []
         if op == "reduce":
             if not spec.reduce:
                 raise ValueError(
@@ -636,17 +760,24 @@ class GridBackend:
         else:  # op == "one"
             fn = None
         index = routing.split_index(op, n, r)
-        # select/select_kw (Task 7 plumbs them onto Dispatched; Task 8 consumes them actor-side in
+        # select/select_kw (plumbed onto Dispatched here; consumed actor-side in
         # `workers/ray.py:_resolve_dispatched`). None ⇒ no selection, which is both the DPO case
         # (select_kw absent) and every non-selecting Sharded edge.
         select = spec.select if select_kw is not None else None
-        # readers = the non-DP group size per kept ref (§9.5): ranks sharing a dp_rank but differing
+        # readers = the non-DP group size per kept ref: ranks sharing a dp_rank but differing
         # in TP/PP pull the SAME sample, so Kc/dp_world of them count. `select` is opt-in (only
         # GRPO's train passes the kwargs; DPO shares the entry and doesn't), and without it every
         # rank materializes the full slice — so readers stays Kc there or the BulkStore entry pops
-        # early. dp_world=None ⇒ Kc, exact today (no TP/PP inside the rank world); readers_for is the seam
-        # for when one gains it (a mismatch fails loud there, not silently).
-        readers = routing.readers_for(Kc, n, op, select=bool(select), dp_world=None)
+        # early. dp_world=None ⇒ Kc, exact with no TP/PP/CP inside the rank world; readers_for is the
+        # seam for when one gains it (a mismatch fails loud there, not silently). A context-parallel
+        # consumer has Kc/cp DP coordinates, each read by its cp ranks.
+        readers = routing.readers_for(
+            Kc,
+            n,
+            op,
+            select=bool(select),
+            dp_world=Kc // consumer_context_parallel if consumer_context_parallel > 1 else None,
+        )
         # π_old AHEAD PASS: at n_mini > 1 the driver walks the whole (mini, micro) product TWICE —
         # once recording π_old, once training (entrypoints/grpo.py) — so every kept ref is pulled
         # twice per consumer cell instead of once. `readers` is a REFCOUNT, not a call count: leave
@@ -664,6 +795,50 @@ class GridBackend:
         # one owner, forwarded; never two copies of a predicate that must agree.
         if select and bool((select_kw or {}).get("ahead_pass", False)):
             readers *= 2
+        rank_slice = None
+        # A declared `Partition` lets the replica leader partition the whole batch once and publish one
+        # Ray result per (slot, DP rank); each consumer then pulls only its own slot instead of every
+        # producer ref. The train pass and the ahead pass carry the same selection kwargs minus the
+        # routing facts, so both read one cache entry. Ineligible calls (`slots` returns None, or one
+        # uncached slot in all), non-Ray refs, and split edges keep actor-side selection. Empty selection kwargs
+        # (a spec without `select_params`) still select, so they still partition: test `is not None`.
+        partition = spec.partition
+        if (
+            partition is not None
+            and self.train_layout_matches
+            and select
+            and select_kw is not None
+            and (op == "one" or fn == spec.reduce)
+        ):
+            import ray
+
+            if isinstance(refs[0], ray.ObjectRef):
+                kw = {k: v for k, v in select_kw.items() if k not in partition.routing_params}
+                slots = registry.resolve_fn(partition.slots)(**kw)
+                world = Kc // consumer_context_parallel
+                # A prepared token plan also owns a single slot. Without a cached plan, one slot
+                # needs no partition RPC and keeps actor-side selection.
+                if slots is not None:
+                    rank = consumer_k // consumer_context_parallel
+                    static_kw = _declared_kwargs(partition.fn, kw)
+                    # The reducer builds the batch the leader partitions, so edges over the same producer
+                    # refs that differ only in their reducer must not share slots.
+                    key = (tuple(refs), partition.fn, tuple(sorted(static_kw.items())), world, spec.reduce)
+                    # A declared kwarg whose value cannot key the cache (a list, a dict) keeps actor-side
+                    # selection rather than failing the dispatch.
+                    if _hashable(key):
+                        slices = handle.partition_slices.get(key)
+                        if slices is None and slots * world > 1:
+                            # The replica leader has the trainer's imports for deserializing replay metadata.
+                            leader = self.actors[(r, 0)]
+                            # num_returns > 1 yields one reference per slice.
+                            slices = leader.apply_partition.options(num_returns=slots * world).remote(
+                                partition.fn, spec.reduce, world, static_kw, *refs
+                            )
+                            handle.partition_slices[key] = slices
+                        if slices is not None:
+                            slot = registry.resolve_fn(partition.slot)(**kw)
+                            rank_slice = (rank, world, slices[slot * world + rank])
         return Dispatched(
             refs=refs,
             op=op,
@@ -674,7 +849,49 @@ class GridBackend:
             on_metadata=spec.on_metadata,
             select=select,
             select_kw=select_kw if select else None,
+            rank_slice=rank_slice,
+            completions=completions,
         )
+
+    def plan_token_batches(
+        self, wg_name: str, handle: CollectiveHandle, n_mini: int, token_budget: int, *, dispatch_profile: str | None
+    ) -> tuple[int, ...]:
+        """Plan on the policy leader and retain per-lane refs for both training passes."""
+        import ray
+
+        replicas, ranks = self.wg_shapes.get(wg_name, self.shape)
+        if replicas != 1 or handle.shape[1] != 1:
+            raise ValueError("Token batching requires one policy execution replica and single-rank producers")
+        world = ranks // self.wg_context_parallel.get(wg_name, 1)
+        refs = tuple(handle.ref_at(r, 0) for r in range(handle.shape[0]))
+        spec = registry.lookup("trainer", "train", "batch", dispatch_profile=dispatch_profile)
+        if not isinstance(spec, Sharded) or spec.partition is None:
+            raise ValueError("Token batching requires a partitioned training dispatch profile")
+        static_kw = _declared_kwargs(spec.partition.fn, {"n_mini": n_mini, "train_token_budget": token_budget})
+        key = (refs, spec.partition.fn, tuple(sorted(static_kw.items())), world, spec.reduce)
+        if key not in handle.train_micro_counts:
+            leader = self.actors[(0, 0)]
+            # Ineligible layouts select from the original batches at ingress. Do not publish row
+            # objects they cannot consume. Task-produced batches have no actor: project on the
+            # policy leader in that case, preserving the reference-only caller contract.
+            descriptors = (
+                [
+                    handle.source_actors.get((r, 0), leader).describe_token_metadata.remote(ref)
+                    for r, ref in enumerate(refs)
+                ]
+                if self.train_layout_matches
+                else refs
+            )
+            count_ref, plan_ref = leader.plan_token_metadata.options(num_returns=2).remote(
+                n_mini, world, token_budget, *descriptors
+            )
+            counts = tuple(ray.get(count_ref))
+            count = sum(counts) * world
+            if self.train_layout_matches:
+                slices = leader.partition_token_metadata.options(num_returns=count).remote(plan_ref)
+                handle.partition_slices[key] = [slices] if count == 1 else slices
+            handle.train_micro_counts[key] = counts
+        return handle.train_micro_counts[key]
 
     def peer_cells(self, peer: WorkerGroup, consumer_shape: tuple[int, int]) -> dict[tuple[int, int], tuple[int, int]]:
         """Resolve ordinary synchronous peers with the same alignment used for live calls."""
@@ -696,10 +913,11 @@ class GridBackend:
         param: str | None = None,
         dispatch_profile: str | None = None,
         select_kw: dict | None = None,
+        consumer_context_parallel: int = 1,
     ) -> Any:
         """Align ONE arg onto consumer cell (r, k) over the consumer WG's OWN shape.
 
-        Registry-driven per-edge routing (DESIGN §2.1/§2.2, Task A4), in precedence order:
+        Registry-driven per-edge routing, in precedence order:
 
         (a) call-site marker: ``RankAligned`` requires identical producer/consumer shapes and
             forwards the exact ``(r, k)`` peer; ``Sharded``/``Mirror`` unwrap ``.arg`` and build
@@ -714,19 +932,18 @@ class GridBackend:
             pulled; a single-reader ref forwards the raw ref unwrapped (byte-identical to the
             pre-dispatch path). Replica counts differ ⇒ ``ValueError`` naming the unregistered
             ``(kind, method, param)`` and both shapes (the old silent replica-axis clamp is
-            gone — DESIGN §2.1 precedence tier 3).
+            gone — the contract precedence tier 3).
         (d) ``WorkerGroup`` (a peer WG passed to be *called inline*, §1.2 body-mode (b)):
             inject a Ray-free ``PeerClient`` bound to the aligned producer cell's actor. One
             weight-sync sub-case routes BEFORE the general peer form when ``self.weight_routes``
             carries an entry: ``push_weights(rollout)`` on a ``rollout`` arg (producer-driven
-            flat-index bijection, design 2026-07-27 §2). A bind without a route entry (symmetric /
+            flat-index bijection). A bind without a route entry (symmetric /
             non-weight peer edge) takes the general peer form.
         (e) ``Scatter`` (a per-cell sequence): give this cell its slice ``seq[r]``.
         (f) anything else: broadcast, hardcoded identity routing (not align-delegated).
 
         ``RankAligned`` in (a)/(b) forwards one exact-rank ref directly; the other marker/registry
-        forms build a ``Dispatched``. (d)/(e)/(f) are BYTE-IDENTICAL to before this task
-        (WorkerGroup branch changes in Task C1).
+        forms build a ``Dispatched``. (d)/(e)/(f) are BYTE-IDENTICAL to the pre-dispatch path.
 
         Args:
             arg: the single call argument to align (dispatch marker, bare
@@ -738,15 +955,20 @@ class GridBackend:
             method: method name for the lookup (and the ``push_weights`` weight-edge gate).
             param: parameter name for the lookup.
             dispatch_profile: optional algorithm-specific contract selected by the consumer WG.
-            select_kw: resolved ingress-selection kwargs for THIS param (spec 2026-08-12 §3.4,
-                from ``take_control_kwargs`` in ``_actor_args``), threaded onto the registry-hit
+            select_kw: resolved ingress-selection kwargs for THIS param, threaded onto the registry-hit
                 (tier 2) ``Dispatched`` only. ``None`` for every other param and for a call-site
                 marker (out of scope here — a marker declares its own spec).
+            consumer_context_parallel: the consumer WG's context-parallel degree, which sets how
+                many of its ranks read each selected ref.
 
         Returns:
             The per-cell aligned arg: a ``Dispatched``, a forwarded producer ObjectRef, a
             ``PeerClient``/``WeightTargetSet``, a ``Scatter`` slice, or the raw value (broadcast).
         """
+        if isinstance(arg, PerCell):
+            # driver_planned: wrap cell (r, k)'s pre-planned sample ObjectRefs in `RefList` so Ray
+            # does not auto-resolve nested refs prematurely and `_HostImpl` batch-fetches them once.
+            return RefList(tuple(arg.cells[(consumer_r, consumer_k)]))
         if isinstance(arg, RankAligned):
             handle = arg.arg
             if not isinstance(handle, CollectiveHandle):
@@ -761,7 +983,14 @@ class GridBackend:
             return handle.ref_at(consumer_r, consumer_k)
         if isinstance(arg, (Sharded, Mirror)):
             return self._dispatch_from_spec(
-                arg, arg.arg, consumer_r, consumer_shape, kind=kind, method=method, param=param
+                arg,
+                arg.arg,
+                consumer_r,
+                consumer_shape,
+                kind=kind,
+                method=method,
+                param=param,
+                consumer_context_parallel=consumer_context_parallel,
             )
         if isinstance(arg, CollectiveHandle):
             spec = (
@@ -786,7 +1015,9 @@ class GridBackend:
                     kind=kind,
                     method=method,
                     param=param,
+                    consumer_k=consumer_k,
                     select_kw=select_kw,
+                    consumer_context_parallel=consumer_context_parallel,
                 )
             full_map = self.align(arg.shape, consumer_shape, None)
             producer_r, producer_k = full_map[(consumer_r, consumer_k)][0]
@@ -813,7 +1044,7 @@ class GridBackend:
                 raise RuntimeError(f"peer WG {arg.name!r} passed as arg is not bound to a backend")
 
             # ---- Weight-sync edge: policy.push_weights(rollout) — PRODUCER-DRIVEN colocated push
-            # (design 2026-07-27 §2). Called ON the policy WG, so this runs on the POLICY body over the
+            # . Called ON the policy WG, so this runs on the POLICY body over the
             # ``rollout`` arg. Gated on method + role so ONLY the genuine policy→rollout push edge enters
             # here; no other peer-WG edge is rerouted. ``self.weight_routes`` is the POLICY backend's
             # total flat-actor map: every policy cell owns zero or more rollout cells, independently
@@ -864,9 +1095,9 @@ class GridBackend:
                 return LocalPeerRef(arg.name)
             return PeerClient(producer_actor, arg.name)
         if isinstance(arg, Scatter):
-            # NOTE: routing here is hardcoded strict-identity (seq[r]), NOT delegated to
+
             # self.align — a scatter needs error-on-mismatch, unlike dp_aligned's lenient
-            # clamp. When dispatch grows (§8.2 #4 / gather), model this as a virtual
+            # clamp. When dispatch grows (gather), model this as a virtual
             # producer of shape (len,1) through a pluggable Dispatch strategy.
             consumer_replicas = consumer_shape[0]
             if len(arg.seq) != consumer_replicas:
@@ -885,6 +1116,7 @@ class GridBackend:
         kind: str | None = None,
         method: str | None = None,
         dispatch_profile: str | None = None,
+        consumer_context_parallel: int = 1,
     ) -> tuple:
         """Align a full positional+keyword arg set onto consumer cell ``(r, k)`` via ``_align_one``.
 
@@ -897,18 +1129,19 @@ class GridBackend:
             kind: consumer role / registry ``kind``.
             method: method name — with ``kind``, resolves positional param names for the registry lookup.
             dispatch_profile: optional algorithm-specific contract selected by the consumer WG.
+            consumer_context_parallel: the consumer WG's context-parallel degree.
 
         Returns:
             ``(actor_args, actor_kwargs)`` aligned for the cell. When the registry hit for one
-            param declares ``select=`` (spec 2026-08-12 §3.4) and the call passes its
+            param declares ``select=``  and the call passes its
             ``select_params`` control kwargs (``mini``/``micro``/``n_mini``/``n_micro``), those
             kwargs are STRIPPED here (via ``take_control_kwargs``) and never reach ``actor_kwargs``
             — the actor body is still invoked as ``train(batch)``. They are carried instead on that
             one param's ``Dispatched.select``/``select_kw`` for the actor to apply once it
-            materializes (Task 8); absent control kwargs (the DPO case) leave everything unchanged.
+            materializes; absent control kwargs (the DPO case) leave everything unchanged.
         """
         # Param names: positional args bind via the registry's (kind, method) signature
-        # table (Task A3 `bind_param_names`); kwargs already carry their own name.
+        # table (`bind_param_names`); kwargs already carry their own name.
         pos_names = registry.bind_param_names(kind, method, args, kw)[: len(args)]
         target_name, spec = None, None
         for name in list(pos_names) + list(kw.keys()):
@@ -930,6 +1163,7 @@ class GridBackend:
                 param=pos_names[i],
                 dispatch_profile=dispatch_profile,
                 select_kw=select_kw if pos_names[i] == target_name else None,
+                consumer_context_parallel=consumer_context_parallel,
             )
             for i, a in enumerate(args)
         )
@@ -944,6 +1178,7 @@ class GridBackend:
                 param=key,
                 dispatch_profile=dispatch_profile,
                 select_kw=select_kw if key == target_name else None,
+                consumer_context_parallel=consumer_context_parallel,
             )
             for key, v in body_kw.items()
         }
@@ -951,7 +1186,7 @@ class GridBackend:
 
     def hosts(self) -> dict:
         """{(r, k): node_ip} across the mesh — placement introspection read from the
-        actors (DESIGN §4.1), so role bodies don't report their own node."""
+        actors, so role bodies don't report their own node."""
         import ray
 
         vals = ray.get([h.host.remote() for h in self.actors.values()])
@@ -967,6 +1202,150 @@ class GridBackend:
 
         vals = ray.get([h.gpu.remote() for h in self.actors.values()])
         return dict(zip(self.actors.keys(), vals))
+
+    def _submit_replica(self, name: str, replica: int, method: str, args: tuple) -> list[Any]:
+        """Run one call on all lanes of an engine and return the ordered Ray result references."""
+        replicas, ranks = self.wg_shapes.get(name, self.shape)
+        if not 0 <= replica < replicas:
+            raise IndexError(f"replica {replica} outside {name} mesh of {replicas}")
+        return [self.actors[replica, k].invoke.remote(name, method, args, {}) for k in range(ranks)]
+
+    def _realize_placement(
+        self,
+        wg_name: str,
+        args: tuple,
+        kw: dict[str, Any],
+        *,
+        kind: str | None,
+        method: str | None,
+        dispatch_profile: str | None,
+    ) -> tuple[Handle | None, dict[str, Any]]:
+        """Realize the call-level ``Placement`` declared on the call's ``Sharded`` edge, if any.
+
+        Args:
+            wg_name: consumer WG name; selects its OWN ``(R, K)`` sub-shape for the ``ReplicaLanes``.
+            args: positional call args, handed to the realizer as-is.
+            kw: keyword call args, possibly carrying the placement's ``params``.
+            kind: consumer role / registry ``kind``.
+            method: method name; with ``kind``, resolves positional param names for the registry lookup.
+            dispatch_profile: optional algorithm-specific contract selected by the consumer WG.
+
+        Returns:
+            ``(placed, body_kw)``: ``placed`` is the realizer's handle, or ``None`` when the edge declares
+            no placement, the call passes none of its params, the placed argument is an explicit routing
+            marker (``RankAligned``, ``Sharded``, ``Mirror`` or ``Scatter``, which keeps its per-cell
+            routing), or the realizer declines; ``body_kw`` is ``kw`` with the placement params stripped
+            (the identical ``kw`` when none were passed).
+
+        Raises:
+            TypeError: the realizer returned something other than a ``Handle`` or ``None``.
+        """
+        if kind is None or method is None:
+            return None, kw
+        pos_names = registry.bind_param_names(kind, method, args, kw)[: len(args)]
+        spec: Sharded | None = None
+        placement: Placement | None = None
+        bound: Any = None
+        named = [(name, args[i]) for i, name in enumerate(pos_names)] + list(kw.items())
+        for name, value in named:
+            if name is None:
+                continue
+            candidate = registry.lookup(kind, method, name, dispatch_profile=dispatch_profile)
+            if isinstance(candidate, Sharded) and isinstance(candidate.placement, Placement):
+                spec, placement, bound = candidate, candidate.placement, value
+                break
+        if spec is None or placement is None:
+            return None, kw
+        body_kw, params = take_placement_kwargs(spec, kw)
+        if params is None:
+            return None, kw
+        # An explicit call-site routing marker outranks the registry (``_align_one`` precedence tier
+        # (a), and ``Scatter``'s own per-cell slices), and the placement is part of the registry's
+        # routing: keep the marker's per-cell routing, with the placement params stripped.
+        if isinstance(bound, (RankAligned, Sharded, Mirror, Scatter)):
+            return None, body_kw
+        R, K = self.wg_shapes.get(wg_name, self.shape)
+        lanes = ReplicaLanes(wg_name, (R, K), functools.partial(self._submit_replica, wg_name))
+        placed = registry.resolve_fn(placement.realize)(lanes, *args, **body_kw, **params)
+        if placed is not None and not isinstance(placed, Handle):
+            raise TypeError(
+                f"placement realizer {placement.realize} for {kind}.{method} must return a Handle or None, "
+                f"got {type(placed).__name__}"
+            )
+        return placed, body_kw
+
+    def _cell_calls(
+        self, wg_name: str, method: str, args: tuple, kw: dict, kind: str | None, dispatch_profile: str | None
+    ) -> dict[tuple[int, int], GridCellCall]:
+        """Prepare the complete actor invocation for every cell before submitting any work."""
+        R, K = self.wg_shapes.get(wg_name, self.shape)  # this WG's OWN sub-shape (fallback: mesh)
+        context_parallel = int(self.wg_context_parallel.get(wg_name, 1))
+        # Each CP group computes one shard, and rank-partitioned dispatch routes only its first lane,
+        # so the other lanes drop the bulk they pack instead of holding it for a reader that never comes.
+        retire_followers = context_parallel > 1 and (kind, method) in registry.CONTEXT_PARALLEL_SHARD_OUTPUTS
+        # Align every cell before invoking any: a routing error on a later cell (such as a retired
+        # follower lane) must not leave earlier cells running a call whose collectives never complete.
+        calls = {}
+        for r in range(R):
+            for k in range(K):
+                actor_args, actor_kw = self._actor_args(
+                    r,
+                    k,
+                    (R, K),
+                    args,
+                    kw,
+                    kind=kind,
+                    method=method,
+                    dispatch_profile=dispatch_profile,
+                    consumer_context_parallel=context_parallel,
+                )
+                calls[r, k] = GridCellCall(
+                    name=wg_name,
+                    method=method,
+                    args=actor_args,
+                    kw=actor_kw,
+                    retire_output_bulk=retire_followers and k % context_parallel != 0,
+                )
+        return calls
+
+    def try_train_window(
+        self, group: WorkerGroup, batch: Any, mini: int, dispatch: dict[str, Any]
+    ) -> list[dict[str, Any]] | None:
+        """Submit one optimizer window per rank when one model world owns the global reports."""
+        import ray
+
+        shape = self.wg_shapes.get(group.name, self.shape)
+        if shape[0] != 1 or self.dp_reduce_op != "identical" or "train" not in self.dp_methods:
+            return None
+        # A placement realizer can submit work itself. Let ordinary submit own the whole
+        # window in that case, before any microstep is routed or launched here.
+        batch_edge = registry.lookup(group.role, "train", "batch", dispatch_profile=group.dispatch_profile)
+        if isinstance(batch_edge, Sharded) and batch_edge.placement is not None:
+            return None
+        # Route every call before submitting work that enters model-world collectives.
+        if isinstance(batch, (list, tuple)) and batch and isinstance(batch[0], PerCell):
+            microsteps = [
+                self._cell_calls(group.name, "train", (step_plan,), {}, group.role, group.dispatch_profile)
+                for step_plan in batch
+            ]
+        else:
+            microsteps = [
+                self._cell_calls(
+                    group.name,
+                    "train",
+                    (batch,),
+                    dict(dispatch, mini=mini, micro=micro),
+                    group.role,
+                    group.dispatch_profile,
+                )
+                for micro in range(dispatch["n_micro"])
+            ]
+        refs = [
+            self.actors[0, rank].train_window.remote([step[0, rank] for step in microsteps], rank == 0)
+            for rank in range(shape[1])
+        ]
+        # Followers return empty lists; surface failures on every rank.
+        return ray.get(refs)[0]
 
     def submit(
         self,
@@ -997,24 +1376,28 @@ class GridBackend:
         """
         import ray
 
-        R, K = self.wg_shapes.get(wg_name, self.shape)  # this WG's OWN sub-shape (fallback: mesh)
-        refs = {}
-        for r in range(R):
-            for k in range(K):
-                actor_args, actor_kwargs = self._actor_args(
-                    r,
-                    k,
-                    (R, K),
-                    args,
-                    kw,
-                    kind=kind,
-                    method=method,
-                    dispatch_profile=dispatch_profile,
-                )
-                refs[(r, k)] = self.actors[(r, k)].invoke.remote(wg_name, method, actor_args, actor_kwargs)
+        # The edge, not the loop, owns where its items run: a declared placement realizes
+        # the whole call; a declined placement is the default per-cell routing with its params stripped.
+        placed, kw = self._realize_placement(
+            wg_name, args, kw, kind=kind, method=method, dispatch_profile=dispatch_profile
+        )
+        if placed is not None:
+            return placed
+        R, K = self.wg_shapes.get(wg_name, self.shape)
+        calls = self._cell_calls(wg_name, method, args, kw, kind, dispatch_profile)
+        refs = {cell: self.actors[cell].invoke.remote(**call) for cell, call in calls.items()}
         if method in self.dp_methods:
             # Policy R=1 uses ``identical`` because its K-rank model world already reduced the
             # report. Independent execution replicas use typed ``mean`` contributions.
+            if self.data_plane == "driver_planned":
+                ray.get(list(refs.values()))
             per_replica = [refs[(r, 0)] for r in range(R)]
             return Handle(self.comm.all_reduce(per_replica, op=self.dp_reduce_op))
-        return CollectiveHandle(refs, (R, K), getter=ray.get)
+        return CollectiveHandle(
+            refs,
+            (R, K),
+            getter=ray.get,
+            context_parallel=self.wg_context_parallel.get(wg_name, 1),
+            follower_bulk_retired=any(call["retire_output_bulk"] for call in calls.values()),
+            source_actors={cell: self.actors[cell] for cell in refs},
+        )

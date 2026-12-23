@@ -13,10 +13,10 @@
 
 # Cosmos-Framework
 
-**Cosmos-Framework** is an end-to-end framework for training and serving world models, including the **Cosmos3** model family. Everything lives in a single top-level [`cosmos_framework/`](./cosmos_framework) Python package:
+**Cosmos-Framework** is an end-to-end framework for training and serving world models, including the **Cosmos3** model family. The core Python package is [`cosmos_framework/`](./cosmos_framework).
 
 - **Training** — distributed FSDP / TP / CP / PP trainer, native DCP checkpoints with HuggingFace `safetensors` import/export, JSONL / WebDataset / LeRobot dataset adapters. Entry point: `cosmos_framework.scripts.train`. See [`docs/training.md`](./docs/training.md).
-- **Inference** — Diffusers / Transformers / vLLM backends with offline batch generation and online serving (Ray + Gradio). Entry point: `cosmos_framework.scripts.inference`. Ecosystem-facing shim libraries (lightweight standalone wrappers for downstream projects) live under [`packages/`](./packages).
+- **Inference** — Diffusers / Transformers / vLLM backends with offline batch generation and online serving (Ray + Gradio). Entry point: `cosmos_framework.scripts.inference`. Ecosystem-facing shim libraries (lightweight standalone wrappers for downstream projects) live under [`packages/`](./packages). For Cosmos3-Nano generation on GPUs with limited VRAM, see the standalone [Diffusers CPU-GPU offloading adapter](./packages/diffusers-cpu-offloading/README.md).
 - **Policy serving** — a server-client pipeline for deploying Cosmos3 policies. See [`docs/action_policy_droid_server.md`](./docs/action_policy_droid_server.md).
 - **Post-training and RL** — supervised, preference-based, reinforcement-learning, distillation, diffusion, and embodied-policy optimization under `cosmos_framework.posttrain`. See [`docs/posttrain/`](./docs/posttrain/index.md).
 
@@ -26,11 +26,13 @@
 
 ## Framework Documentation
 
-- [Quickstart](#setup)
+- [Quickstart](./docs/get_started/quickstart.md)
+- [Documentation site](https://nvidia.github.io/cosmos-framework/)
 - [Setup](./docs/setup.md)
 - [Training (Supervised Fine-Tuning)](./docs/training.md)
   - [JSONL Dataset](./docs/dataset_jsonl.md)
 - [Inference](./docs/inference.md)
+  - [Inference optimization with NVIDIA NIM](./nim/)
   - [Evaluation](./docs/evaluation.md)
 - [Policy Server](./docs/action_policy_droid_server.md)
 - [Post-training and RL](./docs/posttrain/index.md)
@@ -80,8 +82,8 @@ Users may adjust the GPU count to match their model and underlying hardware arch
 
 ### Transfer-Auto and Sim-Auto
 
-- **Cosmos3-Nano-Transfer-Auto:** Start from **Cosmos3-Nano** to reproduce the training curriculum, or directly fine-tune the **released Transfer-Auto checkpoint** on your own data. See the [Transfer-Auto training skill](./.agents/skills/cosmos3-nano-transfer-auto/post-training/SKILL.md) for both paths.
-- **Cosmos3-Nano-Sim-Auto:** For domain or sensor adaptation, fine-tune Transfer-Auto first, then distill that adapted checkpoint through **TF → TF-dCM → SF-DMD**. See the [Sim-Auto training skill](./.agents/skills/cosmos3-nano-sim-auto/post-training/SKILL.md) and [training guide](./docs/training_sim_auto.md).
+- **Cosmos3-Nano-Transfer-Auto:** Start from **Cosmos3-Nano** to reproduce the training curriculum, or directly fine-tune the **released Transfer-Auto checkpoint** on your own data. See the [Transfer-Auto training skill](./.agents/skills/cosmos3-post-train-simulation-auto/SKILL.md#fine-tune-transfer-auto) for both paths.
+- **Cosmos3-Nano-Sim-Auto:** For domain or sensor adaptation, fine-tune Transfer-Auto first, then distill that adapted checkpoint through **TF → TF-dCM → SF-DMD**. See the [Sim-Auto training skill](./.agents/skills/cosmos3-post-train-simulation-auto/SKILL.md#distill-sim-auto) and [training guide](./docs/training_sim_auto.md).
 
 We recommend completing adaptation before distillation, rather than applying ordinary supervised fine-tuning (SFT) to the released distilled Sim-Auto checkpoint, to preserve its few-step generation behavior. The released Sim-Auto checkpoint can be used directly for [inference](./docs/inference_sim_auto.md).
 
@@ -100,6 +102,12 @@ python -m cosmos_framework.scripts.inference \
     --seed=0
 ```
 
+### Inference optimization with NVIDIA NIM
+
+Simplify optimization and deployment of Cosmos 3 models with NVIDIA NIM. One container for reasoning, generation, and action prediction.
+
+[Build the Docker image](./nim/README.md) · [Run a smoke test](./nim/README.md#run-a-smoke-test)
+
 ## Policy Server
 
 See [Policy Server](./docs/action_policy_droid_server.md) for the full guide.
@@ -111,21 +119,27 @@ single-host recipes to distributed Ray execution. Start with the
 [Posttrain documentation](./docs/posttrain/index.md) or follow the
 [step-by-step container run guide](./docs/posttrain/howto/run-posttrain.md).
 
-The repository has two SFT paths. Use the main [Training](./docs/training.md) path for Cosmos3
-generator, reasoner, and policy recipes built on the framework's native configuration, checkpoint,
-and distributed-training stack. Use [Posttrain SFT](./docs/posttrain/guides/sft.md) for Hugging
-Face-based models outside the Cosmos3 recipes. It currently supports Qwen text models, dense
-Qwen3.5/3.8 multimodal models, and Qwen3-VL/Qwen3-VL-MoE, with a common Hugging Face foundation for
-extending support to additional compatible models.
+See the [model and algorithm support matrix](./docs/post_training/model_algorithm_support.md)
+for supported combinations and reference recipes marked **R**. Support includes reusable training
+cores that may still need configuration, launch scripts or data wiring.
 
-| Algorithm    | Description                                                         | Guide                                                                                                                      |
-| ------------ | ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| DPO          | Offline preference optimization                                     | [DPO](./docs/posttrain/guides/dpo.md)                                                                                      |
-| GRPO         | Group-relative online policy optimization                           | [GRPO](./docs/posttrain/guides/grpo.md)                                                                                    |
-| PPO          | Actor-critic policy optimization, including embodied-agent training | [PPO](./docs/posttrain/guides/ppo.md) · [Embodied PPO examples](./docs/posttrain/howto/run-posttrain.md#8-embodied-ppo)    |
-| OPD          | On-policy distillation from a teacher model                         | [OPD](./docs/posttrain/guides/opd.md)                                                                                      |
-| DiffusionNFT | Online reinforcement learning for diffusion generators              | [DiffusionNFT](./docs/posttrain/guides/nft.md)                                                                             |
-| SFT          | Supervised fine-tuning                                              | —                                                                                                                          |
+For an unlisted combination, start from the closest linked example and adapt its model/data
+wiring. Many compatible models can reuse the existing objective and trainer. Follow the
+[adaptation steps and customization guides](./docs/post_training/model_algorithm_support.md#adding-or-qualifying-another-combination)
+for model inputs, datasets, objectives, rewards and simulators.
+
+For SFT, use the main [Training](./docs/training.md) path for Cosmos3 generator, reasoner and
+policy recipes. Use [Posttrain SFT](./docs/posttrain/guides/sft.md) for Qwen and compatible
+Hugging Face models; the matrix explains model-specific training scope and adaptation needs.
+
+| Algorithm    | Description                                                         | Guide                                                                                                                   |
+| ------------ | ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| DPO          | Offline preference optimization                                     | [DPO](./docs/posttrain/guides/dpo.md)                                                                                   |
+| GRPO         | Group-relative online policy optimization                           | [GRPO](./docs/posttrain/guides/grpo.md)                                                                                 |
+| PPO          | Actor-critic policy optimization, including embodied-agent training | [PPO](./docs/posttrain/guides/ppo.md) · [Embodied PPO examples](./docs/posttrain/howto/run-posttrain.md#8-embodied-ppo) |
+| OPD          | On-policy distillation from a teacher model                         | [OPD](./docs/posttrain/guides/opd.md)                                                                                   |
+| DiffusionNFT | Online reinforcement learning for diffusion generators              | [DiffusionNFT](./docs/posttrain/guides/nft.md)                                                                          |
+| SFT          | Supervised fine-tuning                                              | [Model-specific SFT paths](./docs/post_training/model_algorithm_support.md#supervised-training)                         |
 
 Model integrations include Cosmos3, GR00T-N1.7, π0.5, Alpamayo through AlpaGym, Qwen and
 Qwen-VL families, and general Hugging Face text and vision-language backends. Algorithm support
@@ -140,17 +154,19 @@ tools) can load task-specific instructions for this repo from the bundled
 AgentSkills. Each skill is a self-contained `SKILL.md` that the agent
 invokes automatically when the user's request matches its description.
 
-Skills live in [`.agents/skills/`](./.agents/skills) (canonical) and are
+Find Generate Media, Reasoning, Transfer, NIM, Action and Simulation inference recipes in [the Cosmos skills directory](https://github.com/NVIDIA/cosmos/tree/main/skills). Framework setup and Simulation post-training recipes live in this repository.
+
+Framework skills live in [`.agents/skills/`](./.agents/skills) (canonical) and are
 mirrored under [`.claude/skills/`](./.claude/skills) for Claude Code:
 
-| Skill                                                                            | When it activates                                                                                          |
-| -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| [`cosmos3-setup`](./.agents/skills/cosmos3-setup/SKILL.md)                       | Installation, environment setup, checkpoint downloads, Docker.                                             |
-| [`cosmos3-codebase-nav`](./.agents/skills/cosmos3-codebase-nav/SKILL.md)         | "Where is X" / "where do I change parameter Y" questions across `cosmos_framework/`.                       |
-| [`cosmos3-inference`](./.agents/skills/cosmos3-inference/SKILL.md)               | Running offline or online inference, parallelism, sampling parameters.                                     |
-| [`cosmos3-post-training`](./.agents/skills/cosmos3-post-training/SKILL.md)       | SFT post-training end-to-end: data prep, DCP conversion, launch, export.                                   |
-| [`cosmos-automl`](./.agents/skills/cosmos-automl/SKILL.md)                       | Reasoner hyperparameter search and GEPA prompt optimization; [setup and release status](./docs/automl.md). |
-| [`cosmos3-env-troubleshoot`](./.agents/skills/cosmos3-env-troubleshoot/SKILL.md) | Diagnosing install/runtime errors (ImportError, CUDA, Docker, checkpoint failures).                        |
+| Skill                                                                            | When it activates                                                                                                                        |
+| -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| [`cosmos3-setup`](./.agents/skills/cosmos3-setup/SKILL.md)                       | Installation, environment setup, checkpoint downloads, Docker.                                                                           |
+| [`cosmos3-codebase-nav`](./.agents/skills/cosmos3-codebase-nav/SKILL.md)         | "Where is X" / "where do I change parameter Y" questions across `cosmos_framework/`.                                                     |
+| [`cosmos3-inference`](./.agents/skills/cosmos3-inference/SKILL.md)               | Running offline or online inference, parallelism, sampling parameters.                                                                   |
+| [`cosmos3-post-training`](./.agents/skills/cosmos3-post-training/SKILL.md)       | SFT post-training end-to-end: data prep, DCP conversion, launch, export.                                                                 |
+| [`cosmos-automl`](./.agents/skills/cosmos-automl/SKILL.md)                       | Reasoner hyperparameter search and GEPA prompt optimization; [main/development-branch setup](./docs/automl.md#installation-from-source). |
+| [`cosmos3-env-troubleshoot`](./.agents/skills/cosmos3-env-troubleshoot/SKILL.md) | Diagnosing install/runtime errors (ImportError, CUDA, Docker, checkpoint failures).                                                      |
 
 See [`AGENTS.md`](./AGENTS.md) for the canonical repo map that agents load
 first; the skills above are referenced from there.

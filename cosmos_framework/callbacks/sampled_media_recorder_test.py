@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
+
+from __future__ import annotations
+
 import json
 import sys
 from pathlib import Path
@@ -18,6 +21,7 @@ def _sample_record(iteration: int, caption: str | None = None) -> dict[str, obje
     return {
         "recorded_at": "2026-07-03T00:00:00+00:00",
         "run_id": "run",
+        "restart_attempt": 0,
         "job_name": "job",
         "iteration": iteration,
         "batch_index": iteration,
@@ -36,8 +40,13 @@ def _sample_record(iteration: int, caption: str | None = None) -> dict[str, obje
     }
 
 
-def test_extract_records_from_consumed_image_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("restart_count", [None, "0", "1"])
+def test_extract_records_from_consumed_image_batch(monkeypatch: pytest.MonkeyPatch, restart_count: str | None) -> None:
     monkeypatch.setenv("SLURM_JOB_ID", "12345")
+    if restart_count is None:
+        monkeypatch.delenv("TORCHELASTIC_RESTART_COUNT", raising=False)
+    else:
+        monkeypatch.setenv("TORCHELASTIC_RESTART_COUNT", restart_count)
     callback = SampledMediaRecorder(enabled=True, output_uri="/tmp/samples.lance")
     callback.config = SimpleNamespace(job=SimpleNamespace(name="test_experiment"))
     batch = {
@@ -55,16 +64,17 @@ def test_extract_records_from_consumed_image_batch(monkeypatch: pytest.MonkeyPat
     assert [record["source_dataset_name"] for record in records] == ["source-a", "source-b"]
     assert [record["source_stream"] for record in records] == ["images", "images"]
     assert all(record["run_id"] == "12345" for record in records)
+    assert all(record["restart_attempt"] == int(restart_count or "0") for record in records)
     assert all(record["iteration"] == 7 for record in records)
     assert all(record["rank"] == 3 for record in records)
 
 
-def test_extract_records_preserves_mixed_transfer_source_stream() -> None:
+def test_extract_records_preserves_token_mixed_source_stream() -> None:
     callback = SampledMediaRecorder(enabled=True, output_uri="/tmp/samples.lance")
     batch = {
         "__key__": ["sample-a"],
         "dataset_name": ["transfer_rgb"],
-        "transfer_source_stream": ["transfer_depth_single_view_720"],
+        "task_family": ["transfer_depth_single_view_720"],
     }
 
     records = callback._extract_records(batch, iteration=7, rank=3)
@@ -224,7 +234,7 @@ def test_local_lance_append_upgrades_legacy_table_metadata_only(tmp_path: Path) 
     pa = pytest.importorskip("pyarrow")
     output_uri = str(tmp_path / "samples.lance")
     callback = SampledMediaRecorder(enabled=True, output_uri=output_uri)
-    missing_fields = {"source_stream", "source_id", "conversation", "media_items"}
+    missing_fields = {"restart_attempt", "source_stream", "source_id", "conversation", "media_items"}
     legacy_schema = pa.schema([field for field in callback._table_schema() if field.name not in missing_fields])
     legacy_table = pa.Table.from_pylist([_sample_record(1)], schema=legacy_schema)
     lance.write_dataset(legacy_table, output_uri, mode="create")
@@ -238,3 +248,14 @@ def test_local_lance_append_upgrades_legacy_table_metadata_only(tmp_path: Path) 
     assert upgraded.to_table(columns=["caption"])["caption"].to_pylist() == [None, "recorded caption"]
     assert upgraded.to_table(columns=["source_id"])["source_id"].to_pylist() == [None, ""]
     assert upgraded.to_table(columns=["source_stream"])["source_stream"].to_pylist() == [None, "video_256"]
+
+    # Replayed samples keep the same job and position but retain their attempt identity.
+    replayed = _sample_record(2, caption="recorded caption")
+    replayed["restart_attempt"] = 1
+    callback._write_lance_records([replayed])
+    rows = lance.dataset(output_uri).to_table(columns=["run_id", "iteration", "restart_attempt"]).to_pylist()
+    assert rows == [
+        {"run_id": "run", "iteration": 1, "restart_attempt": None},
+        {"run_id": "run", "iteration": 2, "restart_attempt": 0},
+        {"run_id": "run", "iteration": 2, "restart_attempt": 1},
+    ]

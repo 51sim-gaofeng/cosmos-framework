@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 import contextlib
+import contextvars
 import glob
 import hashlib
 import itertools
@@ -11,6 +12,8 @@ import random
 import re
 import tempfile
 import time
+import urllib.parse
+import urllib.request
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import (
@@ -33,11 +36,11 @@ from omegaconf import OmegaConf
 from typing_extensions import Self, assert_never
 from tyro.conf import Suppress
 
+from cosmos_framework.configs.base.config import Config
 from cosmos_framework.inference.common.config import deserialize_config_dict, structure_config, unstructure_config
 from cosmos_framework.inference.common.init import is_rank0 as is_rank0
 from cosmos_framework.inference.common.public_model_config import load_model_config_from_hf_config
 from cosmos_framework.utils.checkpoint_db import CheckpointDirHf
-from cosmos_framework.utils.config import Config
 from cosmos_framework.utils.flags import TRAINING, StrEnum
 
 if TYPE_CHECKING:
@@ -95,8 +98,37 @@ def _download_file_url(url: str, path: Path):
     raise RuntimeError(f"Failed to download {url} after {_DOWNLOAD_MAX_ATTEMPTS} attempt(s)") from last_exc
 
 
+_HF_HOST = "huggingface.co"
+
+
+def _is_hf_url(url: str) -> bool:
+    """Whether ``url`` points at a Hugging Face host (exact host or subdomain, not a substring match)."""
+    host = urllib.parse.urlsplit(url).hostname or ""
+    return host == _HF_HOST or host.endswith(f".{_HF_HOST}")
+
+
+def _may_send_hf_token(url: str) -> bool:
+    """Whether the Hugging Face token may be sent to ``url`` (https and a Hugging Face host)."""
+    return urllib.parse.urlsplit(url).scheme == "https" and _is_hf_url(url)
+
+
+class _HFRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Drop the token on redirects that leave Hugging Face or https (e.g. presigned CDN URLs need no token)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        # ``newurl`` is already absolute here: ``http_error_302`` joins it with the original URL.
+        if new_req is not None and not _may_send_hf_token(newurl):
+            new_req.remove_header("Authorization")
+        return new_req
+
+
 def _download_file_url_once(url: str, path: Path):
-    if "huggingface.co" in url:
+    if _is_hf_url(url):
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme == "http":
+            # Hugging Face redirects http to https anyway; upgrading first lets the token go over https only.
+            url = parts._replace(scheme="https").geturl()
         _download_file_hf(url, path)
     else:
         import obstore
@@ -110,20 +142,20 @@ def _download_file_url_once(url: str, path: Path):
 
 
 def _download_file_hf(url: str, path: Path):
-    """Download from HuggingFace with token auth."""
-    import urllib.request
-
+    """Download from HuggingFace, sending the token only to Hugging Face hosts over https."""
     url = url.replace("/blob/", "/resolve/")
     headers: dict[str, str] = {}
-    token = os.environ.get("HF_TOKEN")
-    if not token:
-        token_path = Path.home() / ".cache" / "huggingface" / "token"
-        if token_path.is_file():
-            token = token_path.read_text().strip()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    if _may_send_hf_token(url):
+        token = os.environ.get("HF_TOKEN")
+        if not token:
+            token_path = Path.home() / ".cache" / "huggingface" / "token"
+            if token_path.is_file():
+                token = token_path.read_text().strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req) as resp, path.open("wb") as f:
+    # Replaces the default redirect handler.
+    with urllib.request.build_opener(_HFRedirectHandler).open(req) as resp, path.open("wb") as f:
         while chunk := resp.read(8192):
             f.write(chunk)
 
@@ -484,6 +516,7 @@ class ConfigOverrides(OverridesBase):
     """Hydra experiment overrides."""
 
     def _build_config(self) -> None:
+        self.experiment_overrides = _normalize_dotlist_overrides(self.experiment_overrides)
         self.config_file_type = ConfigFileType.from_path(self.config_file)
 
     def build_config(self) -> ConfigArgs:
@@ -534,8 +567,8 @@ class CheckpointConfig(pydantic.BaseModel):
 
     config_file: ConfigFile
     """Path to config file."""
-    s3_uri: str
-    """Checkpoint S3 URI."""
+    s3_uri: str = ""
+    """Optional operator-supplied checkpoint S3 URI."""
     hf: CheckpointDirHf
     """Config for checkpoint on Hugging Face."""
 
@@ -676,6 +709,7 @@ class CheckpointOverrides(ConfigOverrides):
         )
 
     def _build_checkpoint(self, checkpoints: dict[str, CheckpointConfig]):
+        self.experiment_overrides = _normalize_dotlist_overrides(self.experiment_overrides)
         # Detect checkpoint type
         if self.checkpoint_path in checkpoints:
             self.checkpoint_type = CheckpointType.HF
@@ -978,11 +1012,15 @@ class SetupArgs(ABC, CheckpointArgs, ParallelismArgs, QuantizationArgs, Guardrai
     num_iterations: pydantic.PositiveInt
     max_model_len: pydantic.PositiveInt | None
     max_num_seqs: pydantic.PositiveInt | None
+    enable_cpu_offload: bool
+    enable_layerwise_offload: bool
+    prefill_text_kv: bool
     use_batched_cfg: bool
     diffusion_cache: bool
     diffusion_cache_thresh: float | None
     diffusion_cache_residual_order: int | None
     diffusion_cache_max_consecutive_cached: pydantic.NonNegativeInt | None
+    cudnn_deterministic: bool | None
 
     # Subclass must implement these fields/methods
     # ------------------------------------------------------------
@@ -1037,6 +1075,16 @@ class SetupOverrides(ABC, CheckpointOverrides, ParallelismOverrides, Quantizatio
     max_num_seqs: pydantic.PositiveInt | None = 1
     """Maximum number of sequences per batch.  When set, samples are packed into
     batches by number of sequences."""
+    enable_cpu_offload: bool = False
+    """Swap reasoner/generator blocks through CPU (single GPU, no CUDA graphs).
+    Loads network weights on CPU and prepares text K/V in the first forward. VAE and heads remain resident."""
+    enable_layerwise_offload: bool = False
+    """Stream reasoner/generator layers from pinned CPU memory with asynchronous prefetch.
+    Single GPU, no CUDA graphs or runtime quantization; supports ModelOpt FP8 checkpoints.
+    Mutually exclusive with enable_cpu_offload."""
+    prefill_text_kv: bool = False
+    """Prepare text K/V inside the first forward (single GPU, two-way attention, no CUDA graphs).
+    Enabled automatically by either CPU offload mode."""
     use_batched_cfg: bool = False
     """Run conditional and unconditional CFG branches as a single batched forward of
     size 2N instead of two sequential N-forwards. Disabled by default because
@@ -1066,6 +1114,13 @@ class SetupOverrides(ABC, CheckpointOverrides, ParallelismOverrides, Quantizatio
     """Maximum consecutive residual reuses per CFG pathway before forcing a full
     evaluation. ``0`` disables the limit and ``None`` uses the cache default (2).
     Only used when diffusion cache is enabled."""
+    cudnn_deterministic: bool | None = None
+    """Override cuDNN convolution determinism and autotuning during model setup.
+    ``True`` sets ``cudnn.deterministic=True`` and ``cudnn.benchmark=False`` for
+    reproducible kernel selection across process restarts; ``False`` enables
+    cuDNN autotuning (``cudnn.deterministic=False``, ``cudnn.benchmark=True``).
+    ``None`` keeps the loader default (autotuning for HF/frozen-config checkpoints,
+    or the experiment's ``trainer.cudnn`` settings for module-config DCP)."""
 
     def _build_setup(self):
         if self.num_iterations > 1 and not self.benchmark:
@@ -1074,6 +1129,12 @@ class SetupOverrides(ABC, CheckpointOverrides, ParallelismOverrides, Quantizatio
     @abstractmethod
     def build_setup(self) -> SetupArgs:
         """Build setup arguments."""
+
+
+# The bidirectional sampler seeds NumPy's RandomState with the sample seed, which accepts only
+# 0..2**32-1; out-of-range seeds used to fail only after the model had loaded.
+MAX_SEED = 2**32 - 1
+Seed = Annotated[int, pydantic.Field(ge=0, le=MAX_SEED)]
 
 
 class SampleArgs(ArgsBase):
@@ -1085,9 +1146,19 @@ class SampleArgs(ArgsBase):
 
     name: str
     num_outputs: pydantic.PositiveInt
-    seed: int | None
+    seed: Seed | None
     tensors_file: ResolvedFilePath | None
     pickle_file: ResolvedFilePath | None
+
+    @pydantic.model_validator(mode="after")
+    def _check_expanded_seeds(self) -> Self:
+        # Each extra output uses seed + i, so the last one must stay in range too.
+        if self.seed is not None and self.seed + self.num_outputs - 1 > MAX_SEED:
+            raise ValueError(
+                f"seed={self.seed} with num_outputs={self.num_outputs} gives per-output seeds up to "
+                f"{self.seed + self.num_outputs - 1}, above the maximum {MAX_SEED}."
+            )
+        return self
 
     def get_data(self, *, device: str | int = "cpu") -> dict[str, Any]:
         import pickle
@@ -1117,13 +1188,14 @@ class SampleOverrides(OverridesBase):
     """Name of the sample."""
     num_outputs: Training[Annotated[pydantic.PositiveInt | None, tyro.conf.arg(aliases=("-n",))]] = None
     """Number of outputs to generate per sample."""
-    seed: int | None = None
-    """Seed for the random number generator."""
+    seed: Seed | None = None
+    """Seed for the random number generator (0 to 2**32-1)."""
 
     tensors_file: ResolvedFilePath | None = None
-    """Path to data tensors file."""
+    """Path to a data tensors file, e.g. a debug dump from an earlier run. Not accepted by the Ray server."""
     pickle_file: ResolvedFilePath | None = None
-    """Path to data pickle file."""
+    """Path to a data pickle file, e.g. a debug dump from an earlier run. It is unpickled, so only use files you
+    created. Not accepted by the Ray server."""
 
     @override
     @classmethod
@@ -1142,6 +1214,7 @@ class SampleOverrides(OverridesBase):
                         obj.name = path.stem
                 if obj.name in names:
                     raise ValueError(f"Duplicate name: '{obj.name}'")
+                names.add(obj.name)
                 all_objs.append(obj)
         return all_objs
 
@@ -1188,6 +1261,18 @@ def _deep_merge(base: dict, overrides: dict) -> dict:
     return merged
 
 
+_LAUNCH_DIR: contextvars.ContextVar[Path | None] = contextvars.ContextVar("_LAUNCH_DIR", default=None)
+
+
+def current_launch_dir() -> Path:
+    """The folder the current spec file was loaded from, or the current folder outside spec loading.
+
+    Spec files are validated inside a chdir to their own folder; this keeps the folder the run was in
+    just before that chdir available to validators that need it.
+    """
+    return _LAUNCH_DIR.get() or Path.cwd()
+
+
 def _from_file(cls: type[_PydanticModelT], path: Path, override_data: dict[str, Any]) -> list[_PydanticModelT]:
     """Load arguments from a json/jsonl/yaml file.
 
@@ -1206,6 +1291,17 @@ def _from_file(cls: type[_PydanticModelT], path: Path, override_data: dict[str, 
     # Validate data
     # Input paths are relative to the file path
     path = path.expanduser().absolute()
+    launch_token = _LAUNCH_DIR.set(Path.cwd())
+    try:
+        objs = _validate_in_spec_dir(cls, path, data_list, override_data)
+    finally:
+        _LAUNCH_DIR.reset(launch_token)
+    return objs
+
+
+def _validate_in_spec_dir(
+    cls: type[_PydanticModelT], path: Path, data_list: list[Any], override_data: dict[str, Any]
+) -> list[_PydanticModelT]:
     with contextlib.chdir(path.parent):
         objs: list[_PydanticModelT] = []
         for i, data in enumerate(data_list):

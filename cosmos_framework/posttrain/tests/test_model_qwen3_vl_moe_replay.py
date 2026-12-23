@@ -12,11 +12,10 @@ import copy
 import pytest
 import torch
 
-from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.configuration_qwen3_vl_moe import (
+from cosmos_framework.model.reasoner.qwen3_vl_moe.configuration_qwen3_vl_moe import (
     Qwen3VLMoeTextConfig,
 )
-from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.moe import create_text_experts
-from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
+from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
     Qwen3VLMoeTextSparseMoeBlock,
 )
 from cosmos_framework.posttrain.model.qwen3_vl_moe import Qwen3VLMoePolicy, override_qwen3_vl_moe_for_padded_batches
@@ -40,7 +39,6 @@ def _tiny_block(gate_rows: torch.Tensor | None = None, top_k: int = _TOP_K) -> Q
     )
     torch.manual_seed(7)
     block = Qwen3VLMoeTextSparseMoeBlock(config, top_k=top_k)
-    block.experts = create_text_experts(config, implementation_type="naive")
     block.experts.init_weights(torch.device("cpu"))
     if gate_rows is not None:
         with torch.no_grad():
@@ -57,8 +55,9 @@ def _reference(block: Qwen3VLMoeTextSparseMoeBlock, tokens: torch.Tensor, indice
     """``tokens`` dispatched to ``indices`` [N,top_k], combined by this block's softmax scores renormalized over them."""
 
     def expert_out(expert: int, x: torch.Tensor) -> torch.Tensor:
-        gate, up = (x @ block.experts.gate_up_proj[expert]).chunk(2, dim=-1)
-        return (up * torch.nn.functional.silu(gate)) @ block.experts.down_proj[expert]  # [1,H]
+        # Experts are stored output-first: gate_up_proj [E,2I,H] (gate rows, then up rows), down_proj [E,H,I].
+        gate, up = (x @ block.experts.gate_up_proj[expert].mT).chunk(2, dim=-1)
+        return (up * torch.nn.functional.silu(gate)) @ block.experts.down_proj[expert].mT  # [1,H]
 
     with torch.no_grad():
         scores = torch.softmax(tokens @ block.gate.weight.t(), dim=-1)  # [N,E]
@@ -112,8 +111,7 @@ def test_adapter_declares_the_load_balancing_capability_over_its_adapted_blocks(
     policy, _ = _moe_policy()
     for name in ("begin_lbl_collection", "collect_lbl_metadata"):
         assert callable(getattr(policy, name, None)), f"the adapter declares no {name}"
-    # Imported after the behavioural assertion so that a tree without the capability fails on it, not on this ImportError
-    # (review round 1 of fix round 1, finding F3).
+    # Imported after the behavioural assertion so that a tree without the capability fails on it, not on this ImportError.
     from cosmos_framework.posttrain.model.protocol import LoadBalancingPolicy
 
     assert isinstance(policy, LoadBalancingPolicy)

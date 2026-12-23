@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from cosmos_framework.data.generator.sequence_packing import SequencePlan
+from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 from cosmos_framework.inference.args import TransferHintKey
 from cosmos_framework.inference.transfer import (
     _align_ar_frames_to_chunk_partition,
@@ -23,9 +23,10 @@ from cosmos_framework.inference.transfer import (
     build_control_cfg_postprocess,
     build_transfer_batch,
 )
-from cosmos_framework.model.generator.mot.diffusion_cache import DiffusionCache, _velocity_pathways
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel, VelocityPostprocess
-from cosmos_framework.model.generator.utils.data_and_condition import GenerationDataClean
+from cosmos_framework.inference.optimization.diffusion_cache import DiffusionCache, _velocity_pathways
+from cosmos_framework.inference.sampling.velocity_postprocess import VelocityPostprocess
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
+from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean
 
 
 @pytest.fixture(autouse=True)
@@ -460,6 +461,109 @@ def test_generate_transfer_reports_post_alignment_frame_count(monkeypatch: pytes
     resolved_frame_count.assert_called_once_with(17)
     assert generate_causal.call_args.kwargs["total_frames"] == 17
     sample_args.model_copy.assert_called_once_with(update={"num_frames": 17, "fps": 24, "autoregressive": False})
+
+
+@pytest.mark.parametrize("distilled", (True, False))
+@pytest.mark.parametrize("num_conditional_frames", (17, 30))
+def test_autoregressive_transfer_does_not_validate_the_unused_chunk_partition(
+    monkeypatch: pytest.MonkeyPatch, num_conditional_frames: int, distilled: bool
+) -> None:
+    """num_conditional_frames >= chunk only matters for chunked generation; AR runs (args warn it is ignored)."""
+    from cosmos_framework.inference import transfer
+
+    frames = torch.zeros(3, 25, 2, 2, dtype=torch.uint8)  # [C,T,H,W]
+    generated_output = SimpleNamespace()
+    monkeypatch.setattr(transfer, "read_and_resize_media", Mock(return_value=(frames, 24.0, "16,9", (2, 2))))
+    monkeypatch.setattr(transfer, "load_transfer_control_frames", Mock(return_value=frames))
+    monkeypatch.setattr(transfer, "_get_prompt_sample_data", Mock(return_value={"caption": ["prompt"]}))
+    monkeypatch.setattr(transfer, "_generate_causal_transfer_sample", Mock(return_value=generated_output))
+    sample_args = SimpleNamespace(
+        transfer_hints={TransferHintKey.DEPTH: SimpleNamespace(weight=1.0)},
+        resolution="480",
+        vision_path=Path("input.mp4"),
+        num_frames=25,
+        max_frames=25,
+        num_video_frames_per_chunk=17,
+        num_conditional_frames=num_conditional_frames,
+        num_first_chunk_conditional_frames=0,
+        guidance=4.0,
+        aspect_ratio=None,
+        fps=24,
+        autoregressive=True,
+        emphasize_control_in_prompt=False,
+        seed=7,
+        model_copy=Mock(return_value=SimpleNamespace()),
+    )
+    model = SimpleNamespace(
+        config=SimpleNamespace(
+            tokenizer=SimpleNamespace(temporal_compression_factor=4),
+            teacher_forcing_frames_per_chunk=1,
+            fixed_step_sampler_config={} if distilled else None,
+        ),
+        input_caption_key="caption",
+        fixed_step_sampler=Mock(),
+        eval=Mock(),
+    )
+
+    get_num_chunks = Mock(wraps=transfer._get_num_chunks)
+    monkeypatch.setattr(transfer, "_get_num_chunks", get_num_chunks)
+
+    assert transfer.generate_transfer_sample(sample_args, model) is generated_output
+    get_num_chunks.assert_not_called()
+
+
+def test_chunked_transfer_rejects_a_bad_chunk_partition_before_encoding_the_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The chunked path still validates the partition, and still does it before any prompt/model work."""
+    from cosmos_framework.inference import transfer
+
+    frames = torch.zeros(3, 25, 2, 2, dtype=torch.uint8)  # [C,T,H,W]
+    prompt_data = Mock(return_value={"caption": ["prompt"]})
+    resolved_frame_count = Mock()
+    monkeypatch.setattr(transfer, "read_and_resize_media", Mock(return_value=(frames, 24.0, "16,9", (2, 2))))
+    monkeypatch.setattr(transfer, "load_transfer_control_frames", Mock(return_value=frames))
+    monkeypatch.setattr(transfer, "_get_prompt_sample_data", prompt_data)
+    sample_args = SimpleNamespace(
+        transfer_hints={TransferHintKey.DEPTH: SimpleNamespace(weight=1.0)},
+        resolution="480",
+        vision_path=Path("input.mp4"),
+        num_frames=25,
+        max_frames=25,
+        num_video_frames_per_chunk=17,
+        num_conditional_frames=17,
+        num_first_chunk_conditional_frames=0,
+        guidance=4.0,
+        aspect_ratio=None,
+        fps=24,
+        autoregressive=False,
+        emphasize_control_in_prompt=False,
+        seed=7,
+        model_copy=Mock(return_value=SimpleNamespace()),
+    )
+    model = SimpleNamespace(
+        config=SimpleNamespace(
+            tokenizer=SimpleNamespace(temporal_compression_factor=4),
+            teacher_forcing_frames_per_chunk=1,
+            fixed_step_sampler_config=None,
+        ),
+        input_caption_key="caption",
+        fixed_step_sampler=Mock(),
+        eval=Mock(),
+    )
+
+    with pytest.raises(ValueError, match="num_conditional_frames must be smaller"):
+        transfer.generate_transfer_sample(sample_args, model, on_total_frames_resolved=resolved_frame_count)
+    prompt_data.assert_not_called()
+    resolved_frame_count.assert_not_called()
+    model.eval.assert_not_called()
+
+
+def test_chunked_partition_still_rejects_conditioning_as_long_as_the_chunk() -> None:
+    from cosmos_framework.inference import transfer
+
+    with pytest.raises(ValueError, match="num_conditional_frames must be smaller"):
+        transfer._get_num_chunks(total_frames=25, frames_per_chunk=17, conditional_frames=17)
 
 
 @pytest.mark.parametrize("total_frames", (1, 5, 17, 25, 201))

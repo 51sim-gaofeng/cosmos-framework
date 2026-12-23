@@ -14,7 +14,7 @@ import av
 import torch
 from torchvision.transforms import InterpolationMode
 
-from cosmos_framework.data.generator.sequence_packing import SequencePlan
+from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 from cosmos_framework.inference.args import (
     BlurTransferArgs,
     EdgeTransferArgs,
@@ -24,6 +24,7 @@ from cosmos_framework.inference.args import (
     TransferArgs,
     TransferHintKey,
 )
+from cosmos_framework.inference.common.args import MAX_SEED
 from cosmos_framework.inference.inference import _fallback_seed, _get_prompt_sample_data
 from cosmos_framework.inference.transfer_preprocessing import (
     TransferGeometry,
@@ -42,9 +43,10 @@ from cosmos_framework.inference.vision import (
     read_and_resize_media,
     uint8_to_normalized_float,
 )
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel, VelocityPostprocess
-from cosmos_framework.model.generator.reasoner.qwen3_vl.utils import _SYSTEM_PROMPT_TRANSFER
-from cosmos_framework.model.generator.utils.data_and_condition import GenerationDataClean
+from cosmos_framework.inference.sampling.velocity_postprocess import VelocityPostprocess
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
+from cosmos_framework.data.reasoner.processors.qwen3_vl import _SYSTEM_PROMPT_TRANSFER
+from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean
 from cosmos_framework.utils import log
 
 
@@ -129,7 +131,7 @@ def apply_transfer_control_augmentor(
     use_gpu_blur: bool = False,
 ) -> torch.Tensor:
     """Compute edge/blur transfer controls on the fly from uint8 input frames."""
-    from cosmos_framework.data.generator.augmentors.transfer_control_input.control_input import (
+    from cosmos_framework.datasets.generator.augmentors.transfer_control_input.control_input import (
         AddControlInputBlur,
         AddControlInputEdge,
     )
@@ -145,7 +147,7 @@ def apply_transfer_control_augmentor(
     elif hint_key == TransferHintKey.BLUR:
         blur_config = None
         if use_gpu_blur:
-            from cosmos_framework.data.generator.augmentors.transfer_control_input.blur import (
+            from cosmos_framework.datasets.generator.augmentors.transfer_control_input.blur import (
                 BilateralFilterConfig,
                 BlurCombinationConfig,
                 BlurConfig,
@@ -785,6 +787,33 @@ def _load_direct_transfer_inputs(
     return DirectTransferInputs(input_frames, per_hint_frames, reference_media.fps, geometry)
 
 
+def _warn_unused_length_and_fps(
+    sample_args: OmniSampleArgs, total_frames: int, input_fps: float, temporal_compression_factor: int
+) -> None:
+    """Warn when a requested num_frames or fps differs from what this sample actually uses.
+
+    The length comes from the decoded control (capped by max_frames) and the frame rate from the
+    source video; sample fps is only the fallback for image sources, which report 0 fps.
+    """
+    # Stand-ins and samples rebuilt from JSON carry no request record; stay silent for them.
+    requested = getattr(sample_args, "requested_fields", None)
+    if not isinstance(requested, frozenset):
+        return
+    if "fps" in requested and input_fps > 0 and abs(sample_args.fps - input_fps) >= 0.5:
+        log.warning(
+            f"[transfer] 'fps'={sample_args.fps} has no effect with a video input; the output keeps the input "
+            f"video's {input_fps:g} fps. 'fps' is used only for image inputs."
+        )
+    # num_frames was rounded up to the latent grid when the sample was built; compare on that grid.
+    length = math.ceil((total_frames - 1) / temporal_compression_factor) * temporal_compression_factor + 1
+    if "num_frames" in requested and total_frames > 1 and sample_args.num_frames != length:
+        log.warning(
+            f"[transfer] 'num_frames'={sample_args.num_frames} does not set the Transfer output length; the "
+            f"length comes from the control video ({total_frames} frames after the 'max_frames' cap). "
+            "Set 'max_frames' to change it."
+        )
+
+
 def generate_transfer_sample(
     sample_args: OmniSampleArgs,
     model: OmniMoTModel,
@@ -870,9 +899,14 @@ def generate_transfer_sample(
 
     total_frames = first_frames.shape[1]
     temporal_compression_factor = model.config.tokenizer.temporal_compression_factor
+    _warn_unused_length_and_fps(sample_args, total_frames, input_fps, temporal_compression_factor)
     chunk_frames = 1 if total_frames == 1 else num_video_frames_per_chunk
     chunk_frames = math.ceil((chunk_frames - 1) / temporal_compression_factor) * temporal_compression_factor + 1
-    num_chunks, stride = _get_num_chunks(total_frames, chunk_frames, num_conditional_frames)
+    # The causal path generates one latent frame at a time and never reads num_conditional_frames or the
+    # chunk partition, so only the chunked (bidirectional) path computes and validates it. It is computed
+    # here, before the prompt is encoded, so a bad chunk setting still fails early.
+    if not sample_args.autoregressive:
+        num_chunks, stride = _get_num_chunks(total_frames, chunk_frames, num_conditional_frames)
 
     per_hint_frames = {k: pad_temporal_frames(f, max(total_frames, chunk_frames)) for k, f in per_hint_frames.items()}
     if input_frames is not None:
@@ -1031,7 +1065,8 @@ def generate_transfer_sample(
                 control_guidance=sample_args.control_guidance,
                 control_guidance_interval=sample_args.control_guidance_interval,
             ),
-            seed=[seed + chunk_id],
+            # Wrap so a seed near the top of the accepted range stays valid for later chunks.
+            seed=[(seed + chunk_id) % (MAX_SEED + 1)],
             n_sample=1,
             has_negative_prompt=negative_prompt is not None,
             num_steps=sample_args.num_steps,

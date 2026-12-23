@@ -17,25 +17,25 @@ SFT_SERVE_CONTRACTS = (SFT_SERVE_CONTRACT_DEFAULT, SFT_SERVE_CONTRACT_PREFILLS_O
 the objective identity, in place of the environment variable
 ``SFT_SERVE_PREFILLS_OPENER``, which two byte-identical resolved configs could differ by without a trace).
 ``tools_no_prefill``: the serving path of record (Codex ``--thinking high`` -> a Responses request with
-``reasoning.effort`` and the harness's tools -> vLLM 0.24), which prefills NO ``<think>`` after ``<|im_start|>assistant\n``
-(review R138-01), so the student emits the opener itself. ``prefills_opener``: a serve that prefills ``<think>`` for the
+``reasoning.effort`` and the harness's tools -> vLLM 0.24), which prefills NO ``<think>`` after ``<|im_start|>assistant\n``,
+so the student emits the opener itself. ``prefills_opener``: a serve that prefills ``<think>`` for the
 student (a tool-less request with ``reasoning.effort`` or ``enable_thinking``), the only contract under which
-``mask_think_opener=True`` is accepted (review R142-04)."""
+``mask_think_opener=True`` is accepted."""
 
 
-def refuse_unacknowledged_opener_mask(serve_contract: str) -> None:
-    """Raise ``ValueError`` for ``mask_think_opener=True`` under any serve contract but ``prefills_opener``.
+def refuse_unacknowledged_opener_mask(serve_contract: str, *, knob: str = "rl.mask_think_opener") -> None:
+    """Raise ``ValueError`` when an opener/reasoning-prefix mask is enabled outside ``serve_contract='prefills_opener'``.
 
     Called from :meth:`SFTConfig.__post_init__`, so the native recipe's ``prefilled_opener`` variant, a YAML and a ``--``
-    override on the ``default`` variant are judged by the same typed field (review round 142b, section 11; review threads
-    b196e5e99f / 12f2ce563b) instead of training the opener unsupervised under ``recipe_variant: default``.
+    override on the ``default`` variant are judged by the same typed field
+    instead of training the opener unsupervised under ``recipe_variant: default``.
     """
     if serve_contract != SFT_SERVE_CONTRACT_PREFILLS_OPENER:
         raise ValueError(
-            f"rl.mask_think_opener=True is refused under rl.serve_contract={serve_contract!r}: it unsupervises the "
+            f"{knob}=True is refused under rl.serve_contract={serve_contract!r}: it unsupervises the "
             "<think> opener, which fits only a serve that prefills <think> for the student, and the serving path of "
             "record (Codex --thinking high -> a Responses request with reasoning.effort and the harness's 8 tools -> "
-            "vLLM 0.24) prefills NO opener with tools present (review R138-01: the served prefix is "
+            "vLLM 0.24) prefills NO opener with tools present (serving contract: the served prefix is "
             "<|im_start|>assistant\\n, ids 151644 77091 198; tests/fixtures/served_prefix_with_tools.json), so the "
             "student must emit <think> itself and its loss is the only training signal for that token. Set "
             f"rl.serve_contract={SFT_SERVE_CONTRACT_PREFILLS_OPENER} only for a student that will be served by a path "
@@ -46,7 +46,10 @@ def refuse_unacknowledged_opener_mask(serve_contract: str) -> None:
 
 @dataclass
 class SFTDatasetConfig:
-    """Local/S3 JSONL or a map-style conversation factory; exactly one at run time."""
+    """Local/S3 JSONL or a map-style factory; exactly one at run time.
+
+    media_root overrides the JSONL's local/S3 directory for relative media references.
+    """
 
     path: str = ""
     factory: str = ""
@@ -115,6 +118,7 @@ class SFTLRScheduleConfig:
 
 
 SFT_MOE_LBL_METHODS = ("local", "global")
+SFT_CE_BACKENDS = ("logits", "fused")
 
 
 @dataclass
@@ -127,7 +131,7 @@ class SFTConfig(HFRunConfig):
     max_length: int = 4096
     processor_kwargs: dict[str, Any] = field(default_factory=dict)
     # The objective-level knobs the Cosmos post-training recipe of the Qwen3-VL-MoE backbone sets and the SFT seat
-    # did not expose (review R125-D-01). Framework defaults = the pre-existing behaviour; the native recipe
+    # did not expose. Framework defaults = the pre-existing behaviour; the native recipe
     # (``configs/sft_qwen3_vl_moe_native.py``) documents its own values per knob.
     lr_schedule: SFTLRScheduleConfig = field(default_factory=SFTLRScheduleConfig)
     # Cross-entropy reduction exponent ``e`` of ``algorithm/sft.py``: every row contributes ``sum_tokens(CE) / n^e`` over
@@ -136,8 +140,8 @@ class SFTConfig(HFRunConfig):
     # (``weighted_ce_exponent=0.5``, ``cosmos3/algorithm/loss/cross_entropy.py::weighted_cross_entropy_loss``): a row
     # weighs ``sqrt(n)``. ``1.0`` = every row weighs the same.
     ce_exponent: float = 0.0
-    # Unsupervise the ``<think>`` token that opens an assistant turn, and only that token (reviews R134-01 / R134-02,
-    # corrected by review R138-01). Keep ``False``: on the lab's serving path of record Codex ``--thinking high`` sends
+    # Unsupervise the ``<think>`` token that opens an assistant turn, and only that token.
+    # Keep ``False``: on the lab's serving path of record Codex ``--thinking high`` sends
     # ``reasoning.effort`` AND a tools array on every call, and with tools present vLLM 0.24 prefills no opener -- the
     # served prefix is ``<|im_start|>assistant\n`` with NO ``<think>`` (the effort field adds 0 input tokens; measured
     # live, fixture ``tests/fixtures/served_prefix_with_tools.json``) -- so the student must emit ``<think>`` itself as
@@ -145,7 +149,7 @@ class SFTConfig(HFRunConfig):
     # without reasoning (a no-think turn) is rendered with; the opener's loss is the only training signal for that
     # token. ``True`` would leave it unsupervised; what a ``True``-trained student emits there is UNMEASURED with tools
     # present (no such student exists; the first token after ``assistant\n`` with tools present was never sampled), so
-    # the consequence is a RISK, not a measurement (review R142-01): C-04 (the lab's live probe record of the served
+    # the consequence is a RISK, not a measurement: C-04 (the lab's live probe record of the served
     # generation prompt on the A1a deployment, 2026-10-02, outside the repo; primary pointer vLLM 0.24
     # ``reasoning/basic_parsers.py`` 173-181: ``extract_reasoning`` returns all-reasoning only when ``</think>`` is absent)
     # section 3's measured trigger is "an output that carries no ``</think>``" being returned as a reasoning item (a
@@ -155,10 +159,17 @@ class SFTConfig(HFRunConfig):
     # tokens instead of 9), not a path of record; there the supervised opener costs one deterministic token per turn.
     # ``True`` is accepted only under ``serve_contract="prefills_opener"`` (the field below), checked in
     # :meth:`__post_init__` through :func:`refuse_unacknowledged_opener_mask`, so the native recipe's ``prefilled_opener``
-    # variant, a YAML and a ``--`` override on the ``default`` variant are judged by the same typed field (review R142-04,
-    # review round 142b, review threads b196e5e99f / 12f2ce563b).
+    # variant, a YAML and a ``--`` override on the ``default`` variant are judged by the same typed field.
     mask_think_opener: bool = False
-    # The serving contract the trained student is declared for (review threads b196e5e99f / 12f2ce563b: a typed,
+    # Aligns with cosmos_framework's ``mask_inserted_reasoning_prefix`` and ``templates/qwen3.6.jinja`` generation
+    # prefill (``<|im_start|>assistant\n<think>\n``): masks the tokens wholly inside the inserted ``<think>\n`` prefix
+    # at the start of every supervised assistant block. Requires ``serve_contract='prefills_opener'`` and is mutually
+    # exclusive with ``mask_think_opener``.
+    mask_inserted_reasoning_prefix: bool = False
+    # Optional local ``.jinja`` chat template file loaded by ``build_sft_packer`` in place of the checkpoint's shipped
+    # template and bound into ``validation_semantics_identity()`` by content SHA-256.
+    chat_template: str = ""
+    # The serving contract the trained student is declared for (a typed,
     # persisted field, never an environment variable). ``tools_no_prefill`` (default): the path of record, where vLLM
     # 0.24 prefills no ``<think>`` with tools present and the student emits the opener itself, so ``mask_think_opener``
     # stays ``False``. ``prefills_opener``: a serve that prefills ``<think>`` for the student (a tool-less request with
@@ -173,6 +184,18 @@ class SFTConfig(HFRunConfig):
     # before the shares are formed; ``local`` balances each rank's own batch).
     moe_lbl_coeff: float = 0.0
     moe_lbl_method: str = "global"
+    # How the masked CE is computed (``algorithm/sft.py``). ``logits``: the policy returns [B,L,V] logits (every model).
+    # ``fused``: the HF Qwen3.5 dense/MoE root projects only supervised hidden states, ``fused_ce_chunk_size``
+    # tokens at a time, through cosmos_framework's chunked CE (``model/fused_ce.py``); no [B,L,V] logits or gradient
+    # exist. It needs Liger on CUDA, refuses other models and MoE load balancing, and the backend (not the chunk size)
+    # is part of the exact-resume identity.
+    ce_backend: str = "logits"
+    fused_ce_chunk_size: int = 1024
+    # When True, sizes each optimizer update window from the remaining microbatches in the rank's first pass over the
+    # dataset (``min(grad_accum, remaining_microbatches)`` via ``set_accumulation_window``) instead of wrapping the
+    # cursor across the epoch boundary on a partial final batch. Shared identically by ``posttrain`` and ``framework``
+    # trainer backends.
+    single_epoch: bool = False
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -190,10 +213,20 @@ class SFTConfig(HFRunConfig):
             raise ValueError(f"SFT ce_exponent={self.ce_exponent!r} must be a real in [0, 1]")
         if not isinstance(self.mask_think_opener, bool):
             raise TypeError("SFT mask_think_opener must be bool")
+        if not isinstance(self.mask_inserted_reasoning_prefix, bool):
+            raise TypeError("SFT mask_inserted_reasoning_prefix must be bool")
+        if self.mask_think_opener and self.mask_inserted_reasoning_prefix:
+            raise ValueError("SFT mask_think_opener and mask_inserted_reasoning_prefix are mutually exclusive")
+        if not isinstance(self.chat_template, str):
+            raise TypeError("SFT chat_template must be str")
+        if self.chat_template and not self.chat_template.endswith(".jinja"):
+            raise ValueError(f"SFT chat_template={self.chat_template!r} must name a .jinja template file")
         if self.serve_contract not in SFT_SERVE_CONTRACTS:
             raise ValueError(f"SFT serve_contract={self.serve_contract!r} must be one of {SFT_SERVE_CONTRACTS}")
         if self.mask_think_opener:
-            refuse_unacknowledged_opener_mask(self.serve_contract)
+            refuse_unacknowledged_opener_mask(self.serve_contract, knob="rl.mask_think_opener")
+        if self.mask_inserted_reasoning_prefix:
+            refuse_unacknowledged_opener_mask(self.serve_contract, knob="rl.mask_inserted_reasoning_prefix")
         if (
             isinstance(self.moe_lbl_coeff, bool)
             or not isinstance(self.moe_lbl_coeff, (int, float))
@@ -202,6 +235,16 @@ class SFTConfig(HFRunConfig):
             raise ValueError(f"SFT moe_lbl_coeff={self.moe_lbl_coeff!r} must be a real in [0, 1)")
         if self.moe_lbl_method not in SFT_MOE_LBL_METHODS:
             raise ValueError(f"SFT moe_lbl_method={self.moe_lbl_method!r} must be one of {SFT_MOE_LBL_METHODS}")
+        if self.ce_backend not in SFT_CE_BACKENDS:
+            raise ValueError(f"SFT ce_backend={self.ce_backend!r} must be one of {SFT_CE_BACKENDS}")
+        if type(self.fused_ce_chunk_size) is not int or self.fused_ce_chunk_size < 1:
+            raise ValueError(f"SFT fused_ce_chunk_size={self.fused_ce_chunk_size!r} must be an integer >= 1")
+        if not isinstance(self.single_epoch, bool):
+            raise TypeError("SFT single_epoch must be bool")
+        if self.ce_backend == "fused" and self.moe_lbl_coeff > 0:
+            raise ValueError(
+                "SFT ce_backend='fused' does not implement MoE load-balancing auxiliary loss; set moe_lbl_coeff=0"
+            )
         self.processor_kwargs = _normalize_factory_kwargs(self.processor_kwargs)
         json.dumps(self.processor_kwargs, allow_nan=False)
         self.data.__post_init__()

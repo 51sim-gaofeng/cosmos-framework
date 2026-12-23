@@ -20,7 +20,7 @@ from cosmos_framework.posttrain.schema.identity import digest
 class Outcome(str, Enum):
     """How an episode ended.
 
-    ``FAILURE`` is **data, not an error**: at round 3's measured 4.43% yield, ~95% of
+    ``FAILURE`` is **data, not an error**: at a measured 4.43% yield, ~95% of
     episodes legitimately end this way and every one of them is a valid training frame
     sequence. Only ``SIM_ERROR`` (and ``ABANDONED``) means the unit must be re-dispatched.
     Conflating the two is how a pipeline decides a campaign has catastrophically failed
@@ -44,8 +44,8 @@ class EpisodeKey:
 
     NOT positional. Two workers that draw the same key must produce interchangeable data,
     and the sink uses :meth:`slug` as the output path -- so a key that encoded *which*
-    worker or *when* would make resume impossible and duplicates undetectable. Round 1
-    produced 102 duplicate packages precisely because identity was positional.
+    worker or *when* would make resume impossible and duplicates undetectable. An early
+    collection run produced 102 duplicate packages precisely because identity was positional.
     """
 
     suite: str
@@ -100,7 +100,7 @@ class WorkUnit:
     bin-packing plan meaningless.
 
     ``scenario["episodes_per_scene"]`` is the EPOCHS knob in disguise. Under EPOCHS>1,
-    env poisoning stalled 101 windows / 572 episodes across 6 tasks in round 2 (all later
+    env poisoning stalled 101 windows / 572 episodes across 6 tasks in one collection run (all later
     recovered), and during that recovery a THIRD failure class surfaced -- an articulation
     -view corpse -- which was explicitly not covered by the gates written for the first
     two. It MUST be pilot-measured (gate G3), never inferred from an amortization curve.
@@ -192,6 +192,10 @@ class EpisodeResult:
     metrics: dict[str, Any] = field(default_factory=dict)
     artifact_uri: str | None = None
     error: str | None = None
+    #: The lockstep batch (one turn of one scene build) this episode ran in.
+    batch_id: str | None = None
+    #: Batch step on which this lane finished and was published.
+    finished_at_batch_step: int | None = None
 
 
 @dataclass
@@ -216,8 +220,8 @@ class UnitResult:
     #: retry policy is written against it.
     error_class: str | None = None
     #: Slugs of episodes that were NOT run because they were already on disk, and so have
-    #: no :class:`EpisodeResult` here. Only the skip-everything path sets this: an episode
-    #: skipped *individually* is still stepped through the turn and reports normally.
+    #: no :class:`EpisodeResult` here. A unit with some episodes landed runs only the rest
+    #: (:func:`unlanded_unit`) and lists the landed ones here.
     #:
     #: It exists because "did this unit finish" is answered by SLUG COVERAGE, not by a row
     #: count. Without it a unit whose episodes had all landed reports zero episodes, a
@@ -225,6 +229,10 @@ class UnitResult:
     #: as "nothing landed", and the unit is re-dispatched forever -- burning one generation
     #: per pass until it is declared stuck, while its data has been on disk the whole time.
     skipped_landed: tuple[str, ...] = ()
+    #: One summary per lockstep batch this run started, in order, including one cut short by a
+    #: fault (``complete: False``): lane width, steps, and the policy / simulator / publish
+    #: time split. Built by ``driver.run_unit``.
+    batches: list[dict[str, Any]] = field(default_factory=list)
 
     def covered(self) -> set[str]:
         """Slugs this run put (or found) on disk. The evidence a source retires a unit on."""
@@ -242,3 +250,29 @@ class UnitResult:
         without producing a row (see :attr:`skipped_landed`).
         """
         return {e.slug() for e in unit.episodes} - self.covered()
+
+
+def unlanded_unit(unit: WorkUnit, landed: Iterable[str]) -> WorkUnit:
+    """``unit`` narrowed to the episodes whose slugs are not in ``landed``.
+
+    A re-dispatched unit re-runs only what has not landed, as a batch of fewer lanes, so a
+    published episode is never simulated again. The narrowed unit keeps the episode keys (and
+    so the package identities) and records ``requeue_of``; claims stay on the original
+    ``unit_id``.
+    """
+    done = set(landed)
+    remaining = tuple(e for e in unit.episodes if e.slug() not in done)
+    if not remaining:
+        raise ValueError(f"unit {unit.unit_id} has no unlanded episode")
+    if len(remaining) == len(unit.episodes):
+        return unit
+    lanes = int(unit.scenario.get("num_envs", 1))
+    scenario = {**dict(unit.scenario), "num_envs": min(lanes, len(remaining)), "requeue_of": unit.unit_id}
+    return WorkUnit.make(
+        suite=unit.suite,
+        scenario=scenario,
+        episodes=remaining,
+        est_minutes=unit.est_minutes,
+        group_id=unit.group_id,
+        tags=dict(unit.tags),
+    )

@@ -5,7 +5,6 @@ from typing import Any, Literal
 
 import attrs
 
-from cosmos_framework.utils.lazy_config import LazyDict
 from cosmos_framework.configs.base.defaults.activation_checkpointing import ActivationCheckpointingConfig
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.configs.base.defaults.ema import EMAConfig
@@ -14,9 +13,10 @@ from cosmos_framework.configs.base.defaults.multiview_attention import Multiview
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
 from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
 from cosmos_framework.configs.base.defaults.reasoner import VLMConfig
-from cosmos_framework.model.generator.mot.action_io_projector import ACTION_IO_PROJECTOR_TYPES
-from cosmos_framework.model.generator.utils.load_balancing_stats import LBLConfig
-from cosmos_framework.model.generator.utils.sr_latent_noise import SRLatentConditionNoiseConfig
+from cosmos_framework.data.generator.conditioning.sr_latent_noise import SRLatentConditionNoiseConfig
+from cosmos_framework.model.common.load_balancing_stats import LBLConfig
+from cosmos_framework.model.mot.action_io_projector import ACTION_IO_PROJECTOR_TYPES
+from cosmos_framework.utils.lazy_config import LazyDict
 
 # Keep these layout names compatible with exported checkpoint metadata.
 # Define the type locally so configuration loading needs no separate workspace package.
@@ -46,7 +46,7 @@ class DiffusionExpertConfig:
     # Zero disables physical rig embeddings. When enabled, N >= 2 reserves camera IDs
     # 0..N-2 and LiDAR ID N-1, even for camera-only inputs. N is the sensor vocabulary
     # size for the model, not the number of sensors selected in a sample.
-    # Examples for the MADS rig (N=12, camera IDs 0..10, LiDAR ID 11):
+    # Examples for the multiview rig (N=12, camera IDs 0..10, LiDAR ID 11):
     # - Camera only: selecting camera 8 uses row 8; row 11 is unused.
     # - LiDAR only: uses row 11; no vision_view_ids are needed.
     # - Camera + LiDAR: selected cameras use their physical IDs and LiDAR uses row 11.
@@ -264,9 +264,9 @@ class OmniMoTModelConfig:
     # whose noised tokens share one timestep, take the unchunked path. None disables chunking.
     timestep_embedding_chunk_size: int | None = 128_000
 
-    # Keep the raw CP data window on the host and release raw video CUDA inputs
-    # immediately after slot-0 tokenization. H100 multiview experiments opt in;
-    # the model default remains disabled.
+    # Keep the raw CP data window on the host and release raw vision CUDA inputs
+    # immediately after slot-0 tokenization. Memory-constrained CP experiments
+    # opt in; the model default remains disabled.
     release_cp_raw_batch_after_preprocessing: bool = False
 
     # torch.compile knobs (enabled, compiled_region, dynamic, ...).
@@ -340,6 +340,8 @@ class OmniMoTModelConfig:
     # None preserves Auto's separate action controls and control/target item roles.
     # Opt-in batches use separate ragged RGB and full frame-rate action blocks;
     # single-view batches in the same run keep their original dense packing.
+    # This config controls packing/view codes; attention uses the resulting item
+    # layout and the shared multiview_attention settings above.
     multiview_action_conditioning: MultiviewActionConditioningConfig | None = None
 
     # Per-layer NATTEN parameters

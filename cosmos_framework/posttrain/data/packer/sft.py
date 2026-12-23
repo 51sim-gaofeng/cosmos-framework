@@ -11,9 +11,13 @@ No prefix re-render lengths, truncation or model weights. Every assistant turn i
 
 from __future__ import annotations
 
+import hashlib
 import re
+import tempfile
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -28,6 +32,7 @@ from cosmos_framework.posttrain.schema import (
     SFT_SUPERVISE_ALL,
     SFT_SUPERVISE_LAST,
     ObsBundle,
+    RecordedSFTTarget,
     SFTTarget,
 )
 
@@ -52,11 +57,11 @@ _RESERVED = (
     "<|endoftext|>",
 )
 _TEXT_TYPES = {"qwen2", "qwen2_moe", "qwen3", "qwen3_moe"}
-# Families whose checkpoints ship ``Qwen3VLProcessor``: dense Qwen3.5/3.8 (trained through the HF
-# backend) and Qwen3-VL / Qwen3-VL-MoE (trained through the i4-native policy seat, ``model/qwen3_vl.py``;
-# the HF backend still refuses MoE VLMs at ``model/hf.py::_is_moe_vlm``). Other VLM families need
-# their own qualification before they are listed here.
-_VLM_TYPES = {"qwen3_5", "qwen3_vl", "qwen3_vl_moe"}
+# Families whose checkpoints ship ``Qwen3VLProcessor``: dense Qwen3.5/3.8 and Qwen3.5-MoE (Qwen3.6), trained
+# through the HF backend, and Qwen3-VL / Qwen3-VL-MoE (trained through the i4-native policy seat,
+# ``model/qwen3_vl.py``; the HF backend refuses other MoE VLMs in ``model/hf.py::HFModel.__init__``). Other VLM
+# families need their own qualification before they are listed here.
+_VLM_TYPES = {"qwen3_5", "qwen3_5_moe", "qwen3_vl", "qwen3_vl_moe"}
 _MEDIA_KEYS = {"pixel_values", "pixel_values_videos", "image_grid_thw", "video_grid_thw"}
 # The masking contract string per ``SFTTarget.supervise`` value. The all-assistant string is also the packer-level
 # ``validation_semantics_identity()["masking"]`` (unchanged: it names the rule for rows without the field, so no existing
@@ -66,7 +71,7 @@ SUPERVISE_CONTRACTS = {
     SFT_SUPERVISE_ALL: "qwen_chatml_all_assistant_bodies_and_end_v2",
     SFT_SUPERVISE_LAST: "qwen_chatml_last_assistant_body_and_end_v1",
 }
-# The per-row opener rule's suffix (row rule R4, fix round T6c): ``opener="prefilled"`` masks the first ``<think>`` token of
+# The per-row opener rule's suffix (row rule R4): ``opener="prefilled"`` masks the first ``<think>`` token of
 # every supervised assistant block of that row, the rule the run-level ``mask_think_opener`` applies to every row; the
 # run-level knob stays in the packer identity, the row's rule in its contract string.
 OPENER_CONTRACT_SUFFIXES = {SFT_OPENER_SELF: "", SFT_OPENER_PREFILLED: "_opener_prefilled_v1"}
@@ -84,42 +89,138 @@ class SFTPolicyInput:
     masking: str = SUPERVISE_CONTRACTS[SFT_SUPERVISE_ALL]
 
 
-def supervised_assistant_blocks(assistant_blocks: int, supervise: str) -> list[int]:
-    """Indices, in stream order among the ASSISTANT blocks only, of the blocks that carry loss under ``supervise``: every
-    index under ``all_assistant``, the last index alone under ``last_assistant``. The packer paints exactly these blocks;
-    a row validator that counts assistant tokens independently of the labels (per block: body fragments tokenized on
-    their own plus the block's ``<|im_end|>``) must count over the same indices, or its per-block comparison is wrong
-    for a ``last_assistant`` row."""
+def supervised_assistant_blocks(
+    assistant_blocks: int, supervise: str, supervise_last_k: int | None = None
+) -> list[int]:
+    """Indices, in stream order among the ASSISTANT blocks only, of the blocks that carry loss under ``supervise``
+    (and optional ``supervise_last_k``): every index under ``all_assistant``, the last ``k`` indices when
+    ``supervise_last_k`` is set, or the last index alone under ``last_assistant``."""
     if supervise not in SUPERVISE_CONTRACTS:
         raise ValueError(f"SFT supervise must be one of {sorted(SUPERVISE_CONTRACTS)}, got {supervise!r}")
     if not isinstance(assistant_blocks, int) or assistant_blocks < 1:
         raise ValueError("SFT conversation has no assistant target")
+    if supervise_last_k is not None:
+        if type(supervise_last_k) is not int or supervise_last_k < 1 or supervise_last_k > assistant_blocks:
+            raise ValueError(
+                f"SFT supervise_last_k must be an int in [1, {assistant_blocks}], got {supervise_last_k!r}"
+            )
+        if supervise != SFT_SUPERVISE_ALL:
+            raise ValueError(f"SFT supervise_last_k requires supervise={SFT_SUPERVISE_ALL!r}, got {supervise!r}")
+        return list(range(assistant_blocks - supervise_last_k, assistant_blocks))
     return list(range(assistant_blocks)) if supervise == SFT_SUPERVISE_ALL else [assistant_blocks - 1]
 
 
-def masking_contract(supervise: str, opener: str) -> str:
+def masking_contract(supervise: str, opener: str, supervise_last_k: int | None = None) -> str:
     """The row's masking contract string: the supervision rule's string plus the opener rule's suffix."""
     if supervise not in SUPERVISE_CONTRACTS:
         raise ValueError(f"SFT supervise must be one of {sorted(SUPERVISE_CONTRACTS)}, got {supervise!r}")
     if opener not in OPENER_CONTRACT_SUFFIXES:
         raise ValueError(f"SFT opener must be one of {sorted(OPENER_CONTRACT_SUFFIXES)}, got {opener!r}")
+    if supervise_last_k is not None:
+        if type(supervise_last_k) is not int or supervise_last_k < 1 or supervise != SFT_SUPERVISE_ALL:
+            raise ValueError(
+                f"SFT supervise_last_k requires a positive int under supervise={SFT_SUPERVISE_ALL!r}, got {supervise_last_k!r}"
+            )
+        return f"qwen_chatml_last_{supervise_last_k}_assistant_bodies_and_end_v1{OPENER_CONTRACT_SUFFIXES[opener]}"
     return SUPERVISE_CONTRACTS[supervise] + OPENER_CONTRACT_SUFFIXES[opener]
+
+
+def inserted_reasoning_prefix_token_count(
+    tokenizer: Any, prefix_ids: Sequence[int], candidate_ids: Sequence[int]
+) -> int:
+    """Count leading tokens of an assistant body wholly inside the inserted ``<think>\n`` prefill."""
+    if not prefix_ids or not candidate_ids or candidate_ids[0] != prefix_ids[0]:
+        return 0
+    prefix_list = list(prefix_ids)
+    cand_list = list(candidate_ids)
+    if cand_list[: len(prefix_list)] == prefix_list:
+        return len(prefix_list)
+    prefix_text = "<think>\n"
+    window = cand_list[: min(len(prefix_list) + 4, len(cand_list))]
+    decoded = tokenizer.decode(window, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+    if not decoded.startswith(prefix_text):
+        return 1
+    count = 0
+    for size in range(1, len(window) + 1):
+        partial = tokenizer.decode(window[:size], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        if not prefix_text.startswith(partial):
+            break
+        count = size
+    return max(1, count)
+
+
+_BASE64_PAYLOAD_RE = re.compile(r"^[A-Za-z0-9+/=\s]+$")
+
+
+def _is_valid_inline_media_data_uri(uri: str, expected_modality: str) -> bool:
+    """True only for ``data:<expected_modality>/<submime>;base64,<valid-base64-chars>`` with no reserved header tokens."""
+    if not uri.startswith("data:"):
+        return False
+    header, sep, payload = uri[5:].partition(";base64,")
+    if sep != ";base64," or not header or not payload:
+        return False
+    if header.lower().split("/", 1)[0] != expected_modality:
+        return False
+    if any(token in header for token in _RESERVED):
+        return False
+    return bool(_BASE64_PAYLOAD_RE.fullmatch(payload))
+
+
+def contains_reserved_delimiters(value: Any) -> bool:
+    """Return True if any non-media text string in ``value`` holds ChatML/vision delimiters.
+
+    Only validated inline ``data:`` payloads inside ``image``/``video``/``image_url``/``video_url`` media dictionaries
+    skip scanning multi-megabyte base64 bodies (valid base64 characters ``[A-Za-z0-9+/=]`` cannot spell ``<|...|>``);
+    every ordinary text string (such as ``user`` messages or ``tool`` outputs) is checked in full even if it begins with
+    ``data:...;base64,``.
+    """
+    if isinstance(value, str):
+        return any(token in value for token in _RESERVED)
+    if isinstance(value, dict):
+        part_type = value.get("type")
+        if part_type in {"image", "video"} and isinstance(value.get(part_type), str):
+            uri = value[part_type]
+            if _is_valid_inline_media_data_uri(uri, part_type):
+                return any(
+                    contains_reserved_delimiters(k) or (k != part_type and contains_reserved_delimiters(v))
+                    for k, v in value.items()
+                )
+        elif part_type in {"image_url", "video_url"} and isinstance(value.get(part_type), dict):
+            modality = "image" if part_type == "image_url" else "video"
+            inner = value[part_type]
+            uri = inner.get("url")
+            if isinstance(uri, str) and _is_valid_inline_media_data_uri(uri, modality):
+                if any(
+                    contains_reserved_delimiters(k) or (k != "url" and contains_reserved_delimiters(v))
+                    for k, v in inner.items()
+                ):
+                    return True
+                return any(
+                    contains_reserved_delimiters(k) or (k != part_type and contains_reserved_delimiters(v))
+                    for k, v in value.items()
+                )
+        return any(contains_reserved_delimiters(k) or contains_reserved_delimiters(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(contains_reserved_delimiters(item) for item in value)
+    return False
+
+
+def _check_cpu_tensors(value: Any) -> None:
+    if isinstance(value, torch.Tensor) and value.device.type != "cpu":
+        raise ValueError("SFT media inputs must be on CPU")
+    if isinstance(value, dict):
+        for item in value.values():
+            _check_cpu_tensors(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _check_cpu_tensors(item)
 
 
 def _reject_delimiters(value: Any) -> None:
     """Media payloads remain opaque; recursively check textual message/tool metadata."""
-    if isinstance(value, str):
-        if any(token in value for token in _RESERVED):
-            raise ValueError("SFT source contains reserved chat/media delimiters")
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            _reject_delimiters(key)
-            _reject_delimiters(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _reject_delimiters(item)
-    elif isinstance(value, torch.Tensor) and value.device.type != "cpu":
-        raise ValueError("SFT media inputs must be on CPU")
+    _check_cpu_tensors(value)
+    if contains_reserved_delimiters(value):
+        raise ValueError("SFT source contains reserved chat/media delimiters")
 
 
 def _template_variables(template: str) -> frozenset[str]:
@@ -173,16 +274,22 @@ class QwenSFTDataPacker(DataPacker):
         processor: Any = None,
         processor_kwargs: dict[str, Any] | None = None,
         mask_think_opener: bool = False,
+        mask_inserted_reasoning_prefix: bool = False,
+        custom_chat_template_sha256: str | None = None,
+        model_vocab_size: int | None = None,
     ) -> None:
         if isinstance(max_length, bool) or not isinstance(max_length, int) or max_length <= 0:
             raise ValueError("SFT max_length must be a positive integer")
+        if model_vocab_size is not None and (type(model_vocab_size) is not int or model_vocab_size <= 0):
+            raise ValueError("SFT model_vocab_size must be a positive integer")
         if not getattr(tokenizer, "is_fast", False):
             raise ValueError("SFT requires a fast Qwen tokenizer with exact offset mappings")
         self.tokenizer: Any = tokenizer
         self.processor: Any = processor
         self.max_length: int = max_length
+        self.model_vocab_size: int | None = model_vocab_size
         self.processor_kwargs: dict[str, Any] = deepcopy(processor_kwargs or {})
-        # The ``<think>`` opener rule (review R125-D-01 knob 7; reviews R134-01 / R134-02, corrected by review R138-01):
+        # The ``<think>`` opener rule:
         # when on, the token that opens an assistant body receives no loss, and only that token. On the lab's serving
         # path of record the server prefills NO opener: Codex ``--thinking high`` sends ``reasoning.effort`` AND a tools
         # array on every call, and with tools present vLLM 0.24 appends ``<|im_start|>assistant\n`` and nothing more
@@ -200,15 +307,28 @@ class QwenSFTDataPacker(DataPacker):
         # the A1a deployment, 2026-10-02, outside the repo; primary pointer vLLM 0.24 ``reasoning/basic_parsers.py``
         # 173-181: ``extract_reasoning`` returns all-reasoning only when ``</think>`` is absent) section 3's measured
         # trigger, an output that carries no ``</think>`` is returned as reasoning in full, tool-call turns unaffected,
-        # while the closer stays supervised;
-        # review R142-01), and fits only a serve that prefills the opener, where that loss is one deterministic token
+        # while the closer stays supervised), and fits only a serve that prefills the opener, where that loss is one deterministic token
         # per turn (the run declares that serve through the typed field ``rl.serve_contract=prefills_opener``, the only
-        # contract under which ``SFTConfig`` accepts the mask; review R142-04, review threads b196e5e99f / 12f2ce563b).
+        # contract under which ``SFTConfig`` accepts the mask).
+        if not isinstance(mask_inserted_reasoning_prefix, bool):
+            raise TypeError("SFT mask_inserted_reasoning_prefix must be bool")
+        if bool(mask_think_opener) and mask_inserted_reasoning_prefix:
+            raise ValueError("SFT mask_think_opener and mask_inserted_reasoning_prefix are mutually exclusive")
         self.mask_think_opener: bool = bool(mask_think_opener)
+        self.mask_inserted_reasoning_prefix: bool = mask_inserted_reasoning_prefix
+        self.custom_chat_template_sha256: str | None = custom_chat_template_sha256
+        self._recorded_tokenizer_digest: str | None = None
         vocab = tokenizer.get_vocab()
         self._think_id: int | None = vocab.get("<think>") if "</think>" in vocab else None
         if self.mask_think_opener and self._think_id is None:
             raise ValueError("SFT mask_think_opener requires a tokenizer whose vocabulary has <think> and </think>")
+        if self.mask_inserted_reasoning_prefix and self._think_id is None:
+            raise ValueError(
+                "SFT mask_inserted_reasoning_prefix requires a tokenizer whose vocabulary has <think> and </think>"
+            )
+        self._inserted_reasoning_prefix_ids: tuple[int, ...] = (
+            tuple(tokenizer("<think>\n", add_special_tokens=False)["input_ids"]) if self._think_id is not None else ()
+        )
         if tokenizer.pad_token_id is None:
             tokenizer.pad_token_id = tokenizer.eos_token_id
         if tokenizer.pad_token_id is None:
@@ -254,6 +374,12 @@ class QwenSFTDataPacker(DataPacker):
             "masking": "qwen_chatml_all_assistant_bodies_and_end_v2",
             # Present only when on, so the identity of every existing run is unchanged.
             **({"mask_think_opener": True} if self.mask_think_opener else {}),
+            **({"mask_inserted_reasoning_prefix": True} if self.mask_inserted_reasoning_prefix else {}),
+            **(
+                {"custom_chat_template_sha256": self.custom_chat_template_sha256}
+                if self.custom_chat_template_sha256 is not None
+                else {}
+            ),
             "transformers_version": transformers_version,
             "preserve_thinking": "preserve_thinking" in self._template_kwargs(),
             "max_length": self.max_length,
@@ -337,7 +463,18 @@ class QwenSFTDataPacker(DataPacker):
             if not isinstance(content, list):
                 raise ValueError("SFT message content must be text or a list of HF content parts")
             parts = []
-            for part in content:
+            for raw_part in content:
+                if isinstance(raw_part, dict) and raw_part.get("type") in {"image_url", "video_url"}:
+                    url_kind = raw_part["type"]
+                    base_kind = "image" if url_kind == "image_url" else "video"
+                    inner = raw_part.get(url_kind)
+                    if not isinstance(inner, dict) or not isinstance(inner.get("url"), str) or not inner["url"]:
+                        raise ValueError(f"SFT {url_kind} content needs an object with non-empty 'url'")
+                    part = {"type": base_kind, base_kind: inner["url"]}
+                    if "detail" in inner:
+                        part["detail"] = inner["detail"]
+                else:
+                    part = raw_part
                 if not isinstance(part, dict) or part.get("type") not in {"text", "image", "video"}:
                     raise ValueError("SFT supports text, image and video content parts only")
                 kind = part["type"]
@@ -360,8 +497,13 @@ class QwenSFTDataPacker(DataPacker):
             # Text-only Qwen tokenizers expect strings, whereas VLM templates accept content lists.
             normalized = parts if self.processor is not None else "".join(part["text"] for part in parts)
             messages.append({**message, "content": normalized})
-        if not any(message["role"] == "assistant" for message in messages):
+        assistant_total = sum(1 for message in messages if message["role"] == "assistant")
+        if not assistant_total:
             raise ValueError("SFT conversation has no assistant target")
+        if sample.supervise_last_k is not None and sample.supervise_last_k > assistant_total:
+            raise ValueError(
+                f"SFT supervise_last_k={sample.supervise_last_k} exceeds assistant turn count {assistant_total}"
+            )
         if sample.supervise == SFT_SUPERVISE_LAST:
             self._refuse_history_reasoning(messages)
         return messages
@@ -369,11 +511,11 @@ class QwenSFTDataPacker(DataPacker):
     @staticmethod
     def _refuse_history_reasoning(messages: list[dict[str, Any]]) -> None:
         """``supervise="last_assistant"``: every history assistant turn (every assistant turn but the last) must carry no
-        reasoning. The processor template renders a non-empty ``reasoning_content`` as a think block (250 vs 236 ids on
-        review round 151's probe) while the default serve's prefix has none, and it strips an exact ``<think></think>``
+        reasoning. The processor template renders a non-empty ``reasoning_content`` as a think block (250 vs 236 ids in
+        a probe) while the default serve's prefix has none, and it strips an exact ``<think></think>``
         content prefix the tokenizer template keeps; a content opening with any ``<think>`` block never appears in a
         served history (the serve's reasoning parser removed the think text from what the harness replays). The row's
-        prefix would otherwise not be the served prefix (review R151-04). Refused, not warned: a warning in a training
+        prefix would otherwise not be the served prefix. Refused, not warned: a warning in a training
         log stops no launch. ``all_assistant`` rows are untouched."""
         last = max(index for index, message in enumerate(messages) if message["role"] == "assistant")
         for index, message in enumerate(messages[:last]):
@@ -391,7 +533,7 @@ class QwenSFTDataPacker(DataPacker):
             raise ValueError(
                 f"SFT supervise=last_assistant: history assistant turn {index} carries reasoning ({why}); the default "
                 "serve renders no reasoning in the history, so the row's prefix would not be the served prefix (review "
-                "R151-04); strip it from the history turns or supervise all_assistant"
+                "serving contract); strip it from the history turns or supervise all_assistant"
             )
 
     def _validate_boundaries(
@@ -479,7 +621,39 @@ class QwenSFTDataPacker(DataPacker):
         """The template's text for a validated conversation, before media expansion and tokenization."""
         return self._render(self._conversation(sample), sample.tools)
 
-    def sft_process_sample(self, sample: SFTTarget) -> SFTPolicyInput:
+    def sft_process_sample(self, sample: SFTTarget | RecordedSFTTarget) -> SFTPolicyInput:
+        if isinstance(sample, RecordedSFTTarget):
+            from cosmos_framework.posttrain.data.datasets.recorded_sft import recorded_content_identity
+            from cosmos_framework.posttrain.data.packer.agent_episode import load_segment
+            from cosmos_framework.posttrain.roles.rollout.serving.identity import tokenizer_files_digest
+
+            if self.mask_think_opener or self.mask_inserted_reasoning_prefix:
+                raise ValueError(
+                    "recorded SFT tokens own their loss mask; mask_think_opener and mask_inserted_reasoning_prefix must be False"
+                )
+            if self._recorded_tokenizer_digest is None:
+                self._recorded_tokenizer_digest = tokenizer_files_digest(self.tokenizer.name_or_path)
+            if sample.tokenizer_sha256 != self._recorded_tokenizer_digest:
+                raise ValueError("recorded SFT tokenizer differs from the model tokenizer")
+            sequence = load_segment(sample.recording, require_model_inputs=False)
+            ids, mask = sequence.token_ids.tolist(), sequence.loss_mask.tolist()
+            if len(ids) > self.max_length:
+                raise ValueError(
+                    f"recorded SFT length {len(ids)} exceeds max_length={self.max_length}; truncation is forbidden"
+                )
+            # The sampler can emit padded embedding/output rows that have no tokenizer string.
+            # Their validity is owned by the model's vocabulary capacity, not len(tokenizer).
+            if self.model_vocab_size is None:
+                raise ValueError("recorded SFT requires model_vocab_size from the model config")
+            if max(ids) >= self.model_vocab_size:
+                raise ValueError(
+                    f"recorded SFT token ID {max(ids)} exceeds the model vocabulary capacity "
+                    f"{self.model_vocab_size}: {sample.recording.directory} segment {sample.recording.index}"
+                )
+            if recorded_content_identity(ids, sample.tokenizer_sha256) != sample.content_sha256:
+                raise ValueError("recorded SFT content identity differs from its manifest")
+            labels = [token if keep else _IGNORE for token, keep in zip(ids, mask, strict=True)]
+            return SFTPolicyInput(ids, labels, masking="recorded_sampled_tokens_v1")
         messages = self._conversation(sample)
         rendered = self._render(messages, sample.tools)
         roles = self._validate_boundaries(messages, sample.tools, rendered)
@@ -506,22 +680,39 @@ class QwenSFTDataPacker(DataPacker):
                         "part(s); media the template does not render (for example inside an assistant turn) cannot be "
                         "aligned with the processor's outputs"
                     )
-            processed = dict(
-                self.processor(
-                    text=[rendered],
-                    **{key: value for key, value in media.items() if value},
-                    **deepcopy(self.processor_kwargs),
-                    **(
-                        {"return_mm_token_type_ids": True}
-                        if "mm_token_type_ids" in self.processor.model_input_names
-                        else {}
-                    ),
-                    add_special_tokens=False,
-                    padding=False,
-                    truncation=False,
-                    return_tensors="pt",
+            from cosmos_framework.posttrain.data.datasets.sft import decode_data_uri
+
+            with tempfile.TemporaryDirectory(prefix="sft-inline-media-") as inline_dir:
+                resolved_media: dict[str, list[Any]] = {"images": [], "videos": []}
+                inline_idx = 0
+                for modality_key, expected_mod in (("images", "image"), ("videos", "video")):
+                    for item in media[modality_key]:
+                        if isinstance(item, str) and item.startswith("data:"):
+                            mime, raw_bytes = decode_data_uri(item, expected_mod, label="SFT packer")
+                            subtype = mime.split("/", 1)[1].split("+", 1)[0]
+                            ext = "jpg" if subtype == "jpeg" else subtype
+                            tmp_file = Path(inline_dir) / f"{inline_idx}.{ext}"
+                            inline_idx += 1
+                            tmp_file.write_bytes(raw_bytes)
+                            resolved_media[modality_key].append(str(tmp_file))
+                        else:
+                            resolved_media[modality_key].append(item)
+                processed = dict(
+                    self.processor(
+                        text=[rendered],
+                        **{key: value for key, value in resolved_media.items() if value},
+                        **deepcopy(self.processor_kwargs),
+                        **(
+                            {"return_mm_token_type_ids": True}
+                            if "mm_token_type_ids" in self.processor.model_input_names
+                            else {}
+                        ),
+                        add_special_tokens=False,
+                        padding=False,
+                        truncation=False,
+                        return_tensors="pt",
+                    )
                 )
-            )
         ids_tensor = processed.pop("input_ids")  # [1,L]
         if ids_tensor.ndim != 2 or ids_tensor.shape[0] != 1:
             raise ValueError("SFT processor must produce exactly one sequence")
@@ -543,7 +734,7 @@ class QwenSFTDataPacker(DataPacker):
         # The row's rule: every assistant block, or under ``supervise="last_assistant"`` the last one alone, every earlier
         # assistant block left at -100 like the observations around it (the history of a prefix row).
         assistant_blocks = [block for block in blocks if block[1] == "assistant"]
-        supervised = supervised_assistant_blocks(len(assistant_blocks), sample.supervise)
+        supervised = supervised_assistant_blocks(len(assistant_blocks), sample.supervise, sample.supervise_last_k)
         train = bytearray(len(expanded))
         for index in supervised:
             block = assistant_blocks[index]
@@ -562,10 +753,17 @@ class QwenSFTDataPacker(DataPacker):
         # One rule for the run-level knob and the row's own ``opener`` field (row rule R4: the prefilled slice shares the row
         # files with the self rows): the first <think> token of every supervised assistant block carries no loss; applied
         # once, so a row that sets both is not masked twice. A prefilled ROW must have had exactly one opener removed in
-        # every supervised block, or it is refused (review R149-01): its contract string is recorded only when the masking
+        # every supervised block, or it is refused: its contract string is recorded only when the masking
         # happened. The run-level knob on a bare block masks nothing and refuses nothing (the knob is the run's variant,
         # recorded in the packer identity, not the row's contract).
-        if self.mask_think_opener or sample.opener == SFT_OPENER_PREFILLED:
+        if self.mask_inserted_reasoning_prefix:
+            unmasked = labels
+            labels = self._mask_inserted_reasoning_prefixes(ids, labels)
+            if sample.opener == SFT_OPENER_PREFILLED:
+                self._require_at_least_one_opener_per_supervised_block(
+                    unmasked, labels, encoded["offset_mapping"], assistant_blocks, supervised
+                )
+        elif self.mask_think_opener or sample.opener == SFT_OPENER_PREFILLED:
             unmasked = labels
             labels = self._mask_think_openers(ids, labels)
             if sample.opener == SFT_OPENER_PREFILLED:
@@ -579,7 +777,12 @@ class QwenSFTDataPacker(DataPacker):
                 raise ValueError(f"Unsupported SFT processor side input {key!r}")
             if not isinstance(value, torch.Tensor) or value.device.type != "cpu":
                 raise ValueError(f"SFT processor side input {key!r} must be a CPU tensor")
-        return SFTPolicyInput(ids, labels, processed or None, masking=masking_contract(sample.supervise, sample.opener))
+        return SFTPolicyInput(
+            ids,
+            labels,
+            processed or None,
+            masking=masking_contract(sample.supervise, sample.opener, sample.supervise_last_k),
+        )
 
     @staticmethod
     def _require_one_opener_per_supervised_block(
@@ -589,7 +792,7 @@ class QwenSFTDataPacker(DataPacker):
         assistant_blocks: list[re.Match[str]],
         supervised: list[int],
     ) -> None:
-        """``opener="prefilled"`` (review R149-01, fix round T6d): the opener mask must have removed exactly one id in EVERY
+        """``opener="prefilled"``: the opener mask must have removed exactly one id in EVERY
         supervised assistant block of the row. A supervised block without a ``<think>`` opener (a bare turn) would otherwise
         be packed as a self row under a ``_opener_prefilled_v1`` contract string. The removed positions are assigned to
         blocks by their character offsets in the expanded stream; the refusal names the bare blocks (indices among the
@@ -609,16 +812,16 @@ class QwenSFTDataPacker(DataPacker):
                 f"SFT opener=prefilled: supervised assistant block(s) {bare} (indices among the row's assistant turns) do "
                 f"not carry exactly one <think> opener to mask (masked per supervised block {supervised}: "
                 f"{[counts[i] for i in supervised]}); a prefilled row needs a reasoning block in every supervised assistant "
-                "turn (review R149-01)"
+                "turn (serving contract)"
             )
 
     def _mask_think_openers(self, ids: list[int], labels: list[int]) -> list[int]:
         """Unsupervise the ``<think>`` token that opens an assistant body (the first supervised token after an ignored
         one) and nothing else (applied for the run-level ``mask_think_opener`` or for a row whose ``opener`` is
         ``prefilled``, row rule R4; one rule, applied once): the tokens after it -- reasoning text, a second ``<think>``, or
-        the closer of an empty block -- stay supervised. This fits only a serve that prefills the opener (a request without tools; review R138-01): on the
+        the closer of an empty block -- stay supervised. This fits only a serve that prefills the opener (a request without tools): on the
         serving path of record (tools present) vLLM 0.24 prefills nothing after ``<|im_start|>assistant\n``, the
-        student must emit the opener itself, and the default keeps it supervised. (Review R134-02: the earlier rule
+        student must emit the opener itself, and the default keeps it supervised. (The earlier rule
         also masked an empty ``<think>`` + newline + ``</think>`` block token for token as Nemo-Chat does; its newline
         was ``encode("\n")``, so under the exporter's ``<think>\n\n</think>\n\n`` rendering, where ``\n\n`` is ONE
         token, it masked only the opener, while under a single-newline rendering it masked the closer the student has
@@ -626,12 +829,55 @@ class QwenSFTDataPacker(DataPacker):
         assert self._think_id is not None
         # The boundary is read from the ORIGINAL labels, never from ``out``: a body that begins with two consecutive
         # openers (``<think><think>``) masks its first token only. Reading ``out`` made the first masked opener an
-        # ignored neighbour of the second, which then satisfied the boundary test and was masked too (review thread
-        # 19bf3c650f; probe: labels [-100, T, T, 7] -> [-100, -100, -100, 7] before, [-100, -100, T, 7] now).
+        # ignored neighbour of the second, which then satisfied the boundary test and was masked too (probe: labels [-100, T, T, 7] -> [-100, -100, -100, 7] before, [-100, -100, T, 7] now).
         out = list(labels)
         for pos, token in enumerate(ids):
             if token == self._think_id and labels[pos] != _IGNORE and (pos == 0 or labels[pos - 1] == _IGNORE):
                 out[pos] = _IGNORE
+        return out
+
+    @staticmethod
+    def _require_at_least_one_opener_per_supervised_block(
+        before: list[int],
+        after: list[int],
+        offsets: Any,
+        assistant_blocks: list[re.Match[str]],
+        supervised: list[int],
+    ) -> None:
+        removed = [pos for pos, (a, b) in enumerate(zip(before, after, strict=True)) if a != _IGNORE and b == _IGNORE]
+        counts = {index: 0 for index in supervised}
+        for pos in removed:
+            start = offsets[pos][0]
+            for index in supervised:
+                block = assistant_blocks[index]
+                if block.start(2) <= start < block.end():
+                    counts[index] += 1
+                    break
+        bare = [index for index in supervised if counts[index] < 1]
+        if bare:
+            raise ValueError(
+                f"SFT opener=prefilled: supervised assistant block(s) {bare} do not carry a <think> prefix to mask"
+            )
+
+    def _mask_inserted_reasoning_prefixes(self, ids: list[int], labels: list[int]) -> list[int]:
+        """Mask the tokens wholly inside the inserted ``<think>\n`` prefix at each supervised assistant block start."""
+        assert self._think_id is not None and self._inserted_reasoning_prefix_ids
+        out = list(labels)
+        total = len(ids)
+        pos = 0
+        while pos < total:
+            if ids[pos] == self._think_id and labels[pos] != _IGNORE and (pos == 0 or labels[pos - 1] == _IGNORE):
+                end = pos
+                while end < total and labels[end] != _IGNORE:
+                    end += 1
+                width = inserted_reasoning_prefix_token_count(
+                    self.tokenizer, self._inserted_reasoning_prefix_ids, ids[pos:end]
+                )
+                for k in range(pos, min(pos + width, end)):
+                    out[k] = _IGNORE
+                pos = end
+                continue
+            pos += 1
         return out
 
     def sft_compute_max_len(self, processed_samples: list[SFTPolicyInput]) -> int:
@@ -662,10 +908,10 @@ class QwenSFTDataPacker(DataPacker):
         batch: dict[str, Any] = {
             "input_ids": torch.tensor(rows, dtype=torch.long),  # [B,L]
             "labels": torch.tensor(labels, dtype=torch.long),  # [B,L], unshifted
-            # int64 0/1, main's collator contract (tests/test_model_qwen3_vl.py::test_native_causal_mask_accepts_sft_padding_masks
-            # pins it): the native eager mask path (model/qwen3_vl.py::_qwen3_vl_causal_mask) casts a 2-D mask to bool
+            # int64 0/1, main's collator contract (tests/test_data_packer_sft.py::test_collate_attention_mask_is_int64_and_feeds_the_native_eager_mask
+            # pins it): the native eager mask path (the framework's qwen3_vl/utils.py::create_causal_mask) casts a 2-D mask to bool
             # before eager_mask / torch.where, HF models and the SFT objective's 0/1 check accept it. (This branch emitted
-            # torch.bool for that path before main grew the cast; the two met at the rebase of fix round 1.)
+            # torch.bool for that path before main grew the cast; the two met at the rebase.)
             "attention_mask": torch.tensor(masks, dtype=torch.long),  # [B,L]
         }
         side_inputs = [sample.mm_kwargs or {} for sample in sub_batch]
@@ -714,6 +960,8 @@ def build_sft_packer(
     processor_kwargs: dict[str, Any] | None = None,
     trust_remote_code: bool = False,
     mask_think_opener: bool = False,
+    mask_inserted_reasoning_prefix: bool = False,
+    chat_template: str = "",
 ) -> DataPacker:
     """Load public/local metadata only; supported Qwen families are explicit, not generic HF.
 
@@ -722,7 +970,8 @@ def build_sft_packer(
     """
     if Version(transformers_version) < Version("5.8.1"):
         raise RuntimeError(
-            "SFT requires Transformers >=5.8.1; sync posttrain with --no-group transformers4 --group sft"
+            "SFT requires Transformers >=5.8.1; sync posttrain with its default core group (plain `uv sync`), "
+            "not a legacy group"
         )
     if not name_or_path:
         raise ValueError("build_sft_packer requires name_or_path")
@@ -738,13 +987,28 @@ def build_sft_packer(
         tokenizer = AutoTokenizer.from_pretrained(name_or_path, trust_remote_code=trust_remote_code, use_fast=True)
     else:
         raise ValueError(
-            f"Unsupported SFT model_type {model_type!r}; only Qwen text models, dense Qwen3.5/3.8 and "
+            f"Unsupported SFT model_type {model_type!r}; only Qwen text models, Qwen3.5/3.8 (dense and MoE) and "
             "Qwen3-VL / Qwen3-VL-MoE are supported"
         )
+    custom_template_sha: str | None = None
+    if chat_template:
+        template_path = Path(chat_template).expanduser()
+        if not template_path.is_file() or template_path.suffix != ".jinja":
+            raise ValueError(f"SFT chat_template must be an existing .jinja file: {chat_template!r}")
+        template_text = template_path.read_text(encoding="utf-8")
+        if not template_text.strip():
+            raise ValueError(f"SFT chat_template file is empty: {chat_template!r}")
+        tokenizer.chat_template = template_text
+        if processor is not None:
+            processor.chat_template = template_text
+        custom_template_sha = hashlib.sha256(template_text.encode("utf-8")).hexdigest()
     return QwenSFTDataPacker(
         tokenizer,
         processor=processor,
         max_length=max_length,
         processor_kwargs=processor_kwargs,
         mask_think_opener=mask_think_opener,
+        mask_inserted_reasoning_prefix=mask_inserted_reasoning_prefix,
+        custom_chat_template_sha256=custom_template_sha,
+        model_vocab_size=(config.get("text_config") or config).get("vocab_size"),
     )

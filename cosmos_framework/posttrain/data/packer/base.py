@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-"""DataPacker contract + model_type registry (design 2026-07-28).
+"""DataPacker contract + model_type registry.
 
 A DataPacker is the single, model-agnostic, weight-free owner of raw-sample ->
 model-ready-tensor shaping (tokenization, packing, collation). Rollout bodies and
@@ -13,15 +13,16 @@ over `Trajectory` lists, handed to the objective instead of registered by `model
 collator owns tokenization, patchifying and padding). Same invariants as a DataPacker: weight-free,
 CPU-side, one owner per model x objective. Use a DataPacker when the unit is a token sequence (the
 abstract methods below assume prompt ids and a padded max_len); otherwise a batch-assembly function.
-DESIGN.md v3 "Batch-assembly seam" is the architecture statement.
+The packer owns batch assembly; the objective consumes the resulting model inputs.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from cosmos_framework.posttrain.schema import ObsBundle, SFTTarget
+from cosmos_framework.posttrain.schema import ObsBundle, RecordedSFTTarget, SFTTarget
 
 if TYPE_CHECKING:
     from cosmos_framework.posttrain.data.packer.sft import SFTPolicyInput
@@ -137,7 +138,7 @@ class BaseDataPacker(ABC):
         self, completions: list, token_ids: list | None = None, logprobs: list | None = None, **kw
     ) -> list:
         # Optional output-shaping hook (token decode / logprob attach); default passthrough.
-        # NO external offload: posttrain's codec owns the metadata/bulk split (design §0).
+        # NO external offload: posttrain's codec owns the metadata/bulk split.
         return completions
 
     # --- policy (RL) side ---
@@ -160,7 +161,7 @@ class BaseDataPacker(ABC):
     def policy_collate_fn(self, processed_samples: list, computed_max_len: int) -> dict: ...
 
     # --- SFT side (implemented by data.packer.sft; optional for other packers) ---
-    def sft_process_sample(self, sample: SFTTarget) -> SFTPolicyInput:
+    def sft_process_sample(self, sample: SFTTarget | RecordedSFTTarget) -> SFTPolicyInput:
         raise NotImplementedError(_FUTURE)
 
     def sft_compute_max_len(self, processed_samples: list[SFTPolicyInput]) -> int:
@@ -205,6 +206,14 @@ class DataPacker(BaseDataPacker, ABC):
         if getattr(self.tokenizer, "pad_token_id", None) is None:
             self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
 
+    def configure_chat_template_kwargs(self, kwargs: Mapping[str, Any]) -> None:
+        """Bind extra ``apply_chat_template`` keywords (e.g. ``enable_thinking``) to every render.
+
+        Packers that render through a chat template override this; the default refuses, so a configured
+        ``data_packer.chat_template_kwargs`` is never silently ignored by a packer that cannot apply it.
+        """
+        raise ValueError(f"{type(self).__name__} does not support data_packer.chat_template_kwargs")
+
     @property
     def pad_token_id(self) -> int:
         return self.tokenizer.pad_token_id
@@ -234,7 +243,7 @@ class DataPacker(BaseDataPacker, ABC):
         while `get_policy_input` re-tokenizes with `add_special_tokens=False`, and those agree only
         for a tokenizer that adds nothing, so a BOS-adding tokenizer (llama) meant generating from
         one prefix and scoring under another. That premise no longer holds — the objective now
-        PREFERS `policy_info["prompt_ids"]` (design 2026-07-28 §10), and `VLLMRollout` records
+        PREFERS `policy_info["prompt_ids"]`, and `VLLMRollout` records
         `req.prompt_token_ids`, vLLM's OWN tokenization, so the scored prefix is exactly the
         generated one whatever the tokenizer adds. Enforcing it at construction only blocked
         `llama`, which `data/packer/__init__.py` explicitly REGISTERS as supported.
@@ -257,7 +266,7 @@ class DataPacker(BaseDataPacker, ABC):
                 "packer tokenizer adds special tokens (add_special_tokens=True != False); the "
                 "vLLM+packer path scores completions under a different prompt prefix than vLLM "
                 "generated from. Use a no-BOS tokenizer (e.g. Qwen) or feed vLLM pre-tokenized "
-                "prompts (spec §9.6)."
+                "prompts."
             )
 
     def save_state(self, dest_path: str) -> None:

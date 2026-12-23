@@ -58,7 +58,7 @@ class JointPPOOneLogger(OneLoggerLifecycleObserver):
         # Import explicitly: OneLoggerUtils otherwise swallows missing SDK errors.
         from one_logger.core import OneLogger  # noqa: F401
 
-        from cosmos_framework.utils.one_logger import one_logger_utils
+        from cosmos_framework.runtime.launch.one_logger import one_logger_utils
 
         self.updates_per_window = recipe.decisions // recipe.global_minibatch
         self.decisions = recipe.decisions
@@ -68,7 +68,7 @@ class JointPPOOneLogger(OneLoggerLifecycleObserver):
         target = recipe.max_steps // self.updates_per_window
         sdk_config = dict(
             enable_for_current_rank=True,
-            one_logger_project="imaginaire4",
+            one_logger_project="cosmos-framework",
             one_logger_run_name=name,
             one_logger_async=_env_bool("ONE_LOGGER_ASYNC", True),
             log_every_n_train_iterations=1,
@@ -106,15 +106,16 @@ class JointPPOOneLogger(OneLoggerLifecycleObserver):
         return {"enable_one_logger": True, "one_logger_iteration_unit": ITERATION_UNIT} if self.initialized else {}
 
     def _initialize_one_logger(self) -> None:
-        # This driver owns its wrapper, including a partially initialized instance.
+        # This driver owns its wrapper, including a partially initialized instance; its named timer
+        # reads the observer's emission clock like the base observer's wrapper.
         wrapper = self._utils.OneLoggerUtils
         self._one_logger = wrapper.__new__(wrapper)
-        self._one_logger.__init__(self._config)
+        self._one_logger.__init__(self._config, clock=self.now)
         if not getattr(self._one_logger, "one_logger", None):
             raise RuntimeError("OneLogger SDK initialization did not create a telemetry client")
 
     def _release_one_logger(self) -> None:
-        # No imaginaire global wrapper was borrowed or registered by this adapter.
+        # No framework global wrapper was borrowed or registered by this adapter.
         pass
 
     def _checkpoint_iteration(self, model_step: int) -> int:

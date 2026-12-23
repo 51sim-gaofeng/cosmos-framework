@@ -4,9 +4,12 @@
 
 ``overlay_consolidated_onto_hf`` memory-maps a consolidated checkpoint (``torch.save({"net": state_dict})``,
 Hugging Face key names), overlays it onto the HF base with strict key accounting, saves model and processor with
-``save_pretrained`` and rewrites the fused MoE expert tensors in the saved shards back to the CHECKPOINT layout: the
-rollout publishes exactly those tensors into vLLM every step without a transpose, so the checkpoint layout is what
-vLLM expects on disk, while the HF module only accepts the (1, 2)-transposed layout in memory.
+``save_pretrained`` and writes fused MoE experts in the base safetensors layout. Native output-first checkpoints and earlier
+input-first checkpoints are projected through the same base-header contract; fitting the HF module in memory
+is separate from the expert layout written to disk.
+With an output ``dtype`` (``OUTPUT_DTYPES``; the materializer's ``--dtype``) every floating-point tensor is cast first
+(``cast_state_dict``), and ``verify_with_torch`` holds the shards to ``source.to(dtype)``, bitwise; without it the
+tensors keep the source's dtypes.
 
 The remaining functions verify such a directory without a model. ``sync_sidecars`` / ``verify_sidecars`` make the
 tokenizer, processor and generation sidecars byte-identical to the base: transformers >= 5 re-serializes them and
@@ -18,7 +21,7 @@ every other key of each file unchanged, verified as that rule instead of byte id
 (``unified_template_conflicts``) and ``verify_sidecars`` decide about ``additional_chat_templates/`` through ONE helper,
 ``unified_template_directory_conflict`` (the directory is refused whatever it holds). ``safetensors_header``, ``shard_status``
 and ``verify_index`` check the shards' shape torch-free and ``safetensors_reader_error`` asks the pinned safetensors reader
-itself (fix round T6j); ``verify_with_torch`` probes config identity, the on-disk expert
+itself; ``verify_with_torch`` probes config identity, the on-disk expert
 layout, one tensor bitwise and the processor identity on the OUTPUT directory.
 
 Every failure raises ``ConversionError`` with a message naming the real path. torch, transformers and safetensors
@@ -44,6 +47,7 @@ if TYPE_CHECKING:
     import torch
 
 INDEX_FILE = "model.safetensors.index.json"
+_FUSED_EXPERT_SUFFIXES = (".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")
 # What an OPD teacher directory must carry (the OPD launcher probes these) plus the tokenizer config.
 REQUIRED_FILES = (
     "config.json",
@@ -79,7 +83,7 @@ TRAINER_BACKUP_SUFFIX = ".trainer.bak"
 PROCESSOR_TEMPLATE_FILE = "chat_template.json"  # the processor template: what ``AutoProcessor`` renders with
 TOKENIZER_CONFIG_FILE = "tokenizer_config.json"  # its ``chat_template`` key: what a tokenizer-only loader renders with
 CHAT_TEMPLATE_KEY = "chat_template"
-# Recorded in .materialized beside the template shas of a unified export (review R151-05): the serve must set no
+# Recorded in .materialized beside the template shas of a unified export: the serve must set no
 # enable_thinking. Under the unified (processor) template a request with enable_thinking=true is prefilled with the opener
 # token itself, <|im_start|>assistant\n<think> (id 151667, no newline after it; 251 vs 250 ids on the round's probe; row
 # rule R4), while the rows supervise the opener as the student's first token; dsh sends no enable_thinking and the
@@ -87,9 +91,9 @@ CHAT_TEMPLATE_KEY = "chat_template"
 UNIFIED_SERVE_ASSUMPTION = (
     "the serve sets no enable_thinking: under the unified (processor) template a request with enable_thinking=true is "
     "prefilled with the opener token <think> itself (no newline after it) while the rows supervise the opener as the "
-    "student's first token (review R151-05)"
+    "student's first token (serving contract)"
 )
-# Row rule R1 of record (the lab's brain program, 2026-10-02, review round 147c): the unified template is the processor
+# Row rule R1 of record (the lab's brain program, 2026-10-02): the unified template is the processor
 # template with ONE change in its reasoning branch, the replayed ``reasoning_content`` rendered trimmed, so a replay string
 # that arrives with a newline at both ends (dsh's form) renders the canonical block ``<think>\n<text>\n</think>\n`` = the
 # student's own emission form (on the captured request the four positions 7248 / 7254 / 8016 / 8025 read 198 / 624 / 198 /
@@ -98,7 +102,7 @@ UNIFIED_SERVE_ASSUMPTION = (
 PROCESSOR_REASONING_LINE = "{{- '<think>\\n' ~ message.reasoning_content ~ '\\n</think>\\n' }}"
 CANONICAL_REASONING_LINE = "{{- '<think>\\n' ~ (message.reasoning_content | trim) ~ '\\n</think>\\n' }}"
 TEMPLATE_MODE_CANONICAL = "processor-canonical"
-# The two template files a unified export rewrites (fix round T6b): a tokenizer-only loader (vLLM with a tools array) reads
+# The two template files a unified export rewrites: a tokenizer-only loader (vLLM with a tools array) reads
 # tokenizer_config.json, a processor loader (vLLM without tools, AutoProcessor) reads chat_template.json; with both carrying
 # the canonical text a request with or without tools renders the same reasoning form. In SIDECAR_FILES order.
 UNIFIED_TEMPLATE_FILES = (TOKENIZER_CONFIG_FILE, PROCESSOR_TEMPLATE_FILE)
@@ -117,7 +121,7 @@ PREFERRED_TEMPLATE_SIDECARS = (
     "processor_config.json:chat_template",
 )
 # The preferred_by texts of the named-template conflict records: one file under the directory, and the directory itself
-# (fix round T6f: the directory is a conflict whatever it holds; see unified_template_directory_conflict).
+# (the directory is a conflict whatever it holds; see unified_template_directory_conflict).
 NAMED_TEMPLATE_PREFERRED_BY = (
     "the tokenizer loader, as a named template over tokenizer_config.json's key; beside "
     "chat_template.json the processor loader refuses the combination (4.57.6 and 5.8.1)"
@@ -137,6 +141,8 @@ MODEL_IDENTITY_FIELDS = (
 )
 REQUIRED_MODEL_IDENTITY_FIELDS = ("vocab_size", "hidden_size", "num_hidden_layers")
 _MAX_HEADER_BYTES = 256 * 2**20
+# Output dtypes of an export (the materializer's --dtype). None everywhere means the source's own dtypes.
+OUTPUT_DTYPES = ("bfloat16", "float16", "float32")
 
 
 class ConversionError(RuntimeError):
@@ -213,7 +219,7 @@ def write_config_from_base(export: str, base: str, backup_suffix: str = TRAINER_
     Why: ``save_pretrained`` under transformers 5 re-serializes the config in its own format (``num_local_experts`` for
     ``num_experts``, ``rope_parameters`` for ``rope_scaling`` + ``rope_theta``, ``vision_config.model_type`` renamed,
     ``text_config.tie_word_embeddings: true`` added beside the top-level ``false``), which the evaluation service's
-    transformers 4.57 reads as a different model (review R125-D-08). The weights are the base's architecture, so the
+    transformers 4.57 reads as a different model. The weights are the base's architecture, so the
     base's config is the one true description. Requires equal structural identity; idempotent (a kept backup is never
     overwritten).
     """
@@ -260,8 +266,8 @@ def read_processor_template(base: str) -> str:
     """The processor chat template's text: ``<base>/chat_template.json``'s ``chat_template`` string, what the processor
     loader's legacy path indexes as ``chat_template_json["chat_template"]`` (processing_utils.py 4.57.6:1072, 5.8.1:1083; a
     KeyError at load when the key is absent). ``ConversionError`` when the file is missing or unreadable or is not a JSON
-    object (``_read_json_file``'s texts), or when the key is not a non-empty string, naming what was found (review R149E-02:
-    ``{}`` used to pass the materializer's preflight and fail the loader, after the removal of those rounds)."""
+    object (``_read_json_file``'s texts), or when the key is not a non-empty string, naming what was found
+    (``{}`` used to pass the materializer's preflight and fail the loader, after an earlier fix)."""
     path = os.path.join(base, PROCESSOR_TEMPLATE_FILE)
     payload, _ = _read_json_file(path)
     template = payload.get(CHAT_TEMPLATE_KEY)
@@ -317,8 +323,8 @@ def decode_json_bytes(raw: bytes) -> Any:
     """The ONE JSON decoder of the materializer's preflight and of this module's readers: the bytes decoded as strict UTF-8 text,
     then ``json.loads`` (what ``model_identity``, ``_read_json_file`` and transformers' ``open(..., encoding="utf-8")`` readers do
     in the staged build). ``ByteOrderMarkError`` (a ``ValueError``) when the bytes start with the UTF-8 byte-order
-    mark, named: review R149F-01, where the preflight's ``json.loads(bytes)`` stripped the mark and passed a ``config.json`` that
-    ``write_config_from_base`` then refused, after the removal of those rounds; ``UnicodeDecodeError`` / ``JSONDecodeError`` (both ``ValueError``)
+    mark, named: the case where the preflight's ``json.loads(bytes)`` stripped the mark and passed a ``config.json`` that
+    ``write_config_from_base`` then refused, after an earlier fix; ``UnicodeDecodeError`` / ``JSONDecodeError`` (both ``ValueError``)
     for bytes that are not UTF-8 JSON."""
     if raw.startswith(UTF8_BOM):
         raise ByteOrderMarkError(
@@ -373,7 +379,7 @@ def _dumps_like(mapping: dict[str, Any], reference: dict[str, Any], raw: bytes) 
 def read_base_template_file(base: str, name: str) -> tuple[dict[str, Any], bytes, str]:
     """``(mapping, raw bytes, the file's own template text)`` of ``<base>/<name>`` for a name in ``UNIFIED_TEMPLATE_FILES``:
     what ``write_unified_chat_template`` reads, exposed so the materializer's preflight can refuse a base it cannot unify
-    before anything is published or removed (fix round T6f). ``ConversionError`` when the file is missing, unreadable, not
+    before anything is published or removed. ``ConversionError`` when the file is missing, unreadable, not
     an object or carries no ``chat_template`` string."""
     mapping, raw = _read_json_file(os.path.join(base, name))
     template = mapping.get(CHAT_TEMPLATE_KEY)
@@ -403,7 +409,7 @@ def write_unified_chat_template(out: str, base: str) -> dict[str, Any]:
     ``<out>/tokenizer_config.json`` and ``<out>/chat_template.json``, as the base's mappings with ``chat_template`` set to
     the base's PROCESSOR template in its CANONICAL form (``canonicalize_processor_template``: the one reasoning-branch
     change of row rule R1, ``template_mode`` ``processor-canonical``), every other key of each file unchanged and, when
-    the base's file is a plain ``json.dumps`` rendering, every other line byte-equal (fix round T6b: before it only the
+    the base's file is a plain ``json.dumps`` rendering, every other line byte-equal (before it only the
     tokenizer file was rewritten and a request without tools still rendered the base's padded form).
 
     Why: a tokenizer-only loader (vLLM's chat path for a request that carries a tools array) renders the tokenizer
@@ -441,7 +447,7 @@ def chat_template_record(out: str, base: str, *, unified_chat_template: bool) ->
     sha256 (None when the base ships no ``chat_template.json`` and the option is off), the base's tokenizer template
     sha256 and the export's tokenizer template sha256 (the shipped canonical text's under the option), and under the
     option the ``template_mode``, the two ``files`` with the ``shipped`` sha256 of each, the one-hunk ``canonical_diff``
-    (row rule R1) and the serve assumption ``UNIFIED_SERVE_ASSUMPTION`` (review R151-05)."""
+    (row rule R1) and the serve assumption ``UNIFIED_SERVE_ASSUMPTION``."""
     try:
         processor_template: str | None = read_processor_template(base)
     except ConversionError:
@@ -470,7 +476,7 @@ def chat_template_record(out: str, base: str, *, unified_chat_template: bool) ->
         record["canonical_diff"] = canonical_template_diff(processor_template)
         record["serve_assumption"] = UNIFIED_SERVE_ASSUMPTION
         # The loader-preferred sidecars the base carries with the canonical text (none for the base of record); a divergent
-        # one was refused before the build (fix round T6e).
+        # one was refused before the build.
         record["preferred_sidecars"] = unified_template_conflicts(base)[1]
     return record
 
@@ -509,7 +515,7 @@ def unified_template_directory_conflict(root: str, name: str = SIDECAR_DIRS[0]) 
     its direct entries as ``{name, kind, sha256}`` (``kind`` ``file`` with the sha256 of the bytes, ``directory``, or
     ``other``), or ``None`` when no such directory exists.
 
-    Loader facts, read on the two pinned versions (``docker/posttrain/environment/pyproject.toml:64-65``): both loaders
+    Loader facts, read on the two pinned versions (``cosmos_framework/posttrain/pyproject.toml:64-65``): both loaders
     discover named templates of a local path with ``Path(root, "additional_chat_templates").is_dir()`` followed by
     ``glob("*.jinja")`` (tokenization_utils_base.py 4.57.6:2030-2037 and 5.8.1:1665-1670; processing_utils.py
     4.57.6:953-958 and 5.8.1:968-973), so an EMPTY directory, one holding sub-directories only, and files without the
@@ -521,8 +527,8 @@ def unified_template_directory_conflict(root: str, name: str = SIDECAR_DIRS[0]) 
     final verifier must allow. A sub-directory whose NAME ends in ``.jinja`` is NOT ignored: ``Path.glob("*.jinja")``
     returns it, the tokenizer's ``open()`` on it raises IsADirectoryError (4.57.6:2195, 5.8.1:1802) and the processor refuses
     the combination beside ``chat_template.json`` (4.57.6:1073-1079, 5.8.1:1084-1090); the record lists it as ``kind``
-    ``directory`` and both checks refuse it before a loader sees it (review R149D-03). The default path reads the same
-    record to refuse a directory with entries that are not regular files (the materializer's ``preflight``, R149D-01)."""
+    ``directory`` and both checks refuse it before a loader sees it. The default path reads the same
+    record to refuse a directory with entries that are not regular files (the materializer's ``preflight``)."""
     directory = os.path.join(root, name)
     if not os.path.isdir(directory):
         return None
@@ -561,7 +567,7 @@ def unified_template_conflicts(base: str) -> tuple[list[dict[str, Any]], list[di
     (``PREFERRED_TEMPLATE_SIDECARS``), each as ``{file, sha256, preferred_by, equals_canonical}``: ``chat_template.jinja``
     and a ``chat_template`` key in ``processor_config.json`` are allowed when their text equals the canonical processor
     template; the ``additional_chat_templates/`` DIRECTORY is a conflict whatever it holds (the record of
-    ``unified_template_directory_conflict``, the helper the final verifier decides by too; fix round T6f), followed by one
+    ``unified_template_directory_conflict``, the helper the final verifier decides by too), followed by one
     record per direct regular file in it with its sha256 (the tokenizer loader prefers named templates over the config
     key; beside ``chat_template.json`` the processor loader refuses the combination outright). Torch-free; reads the BASE
     only, so the materializer can refuse before anything is published or removed."""
@@ -626,8 +632,8 @@ def refuse_unified_template_conflicts(base: str) -> list[dict[str, Any]]:
 
 
 def preflight_unified_base(base: str) -> list[dict[str, Any]]:
-    """Every torch-free refusal of unified mode that reads the BASE alone, in one call for the materializer's preflight
-    (fix round T6f): both template files parse and carry a template string (``read_base_template_file``, what
+    """Every torch-free refusal of unified mode that reads the BASE alone, in one call for the materializer's preflight:
+    both template files parse and carry a template string (``read_base_template_file``, what
     ``write_unified_chat_template`` needs after the overlay), the processor template canonicalizes and no loader-preferred
     sidecar conflicts (``refuse_unified_template_conflicts``, which calls ``canonical_processor_template``). Returns the
     allowed sidecars."""
@@ -681,7 +687,7 @@ def verify_unified_tokenizer_config(out: str, base: str) -> None:
 
 
 def verify_unified_template_files(out: str, base: str) -> list[str]:
-    """The rule for BOTH template files of a unified export (fix round T6b), in ``SIDECAR_FILES`` order; returns the
+    """The rule for BOTH template files of a unified export, in ``SIDECAR_FILES`` order; returns the
     names checked."""
     for name in UNIFIED_TEMPLATE_FILES:
         _verify_unified_file(out, base, name)
@@ -693,12 +699,12 @@ def service_processor_config(base: str) -> dict[str, Any]:
     ``preprocessor_config.json`` (its ``image_processor_type`` included, verbatim), the video block the base's
     ``video_preprocessor_config.json``; ``processor_class`` is the base's. Per-call media kwargs a run sets
     (``rl.processor_kwargs``) are call-time overrides recorded in its ``config_resolved.yaml``, not processor defaults,
-    and are deliberately not baked in (review R125-D-10).
+    and are deliberately not baked in.
 
     Scope of record (this helper's output was measured against the file served beside the A1a export): a unit-tested
     helper with NO production caller. The materializer CLI copies the base's sidecars verbatim and removes a
     ``processor_config.json`` the base lacks (``sync_sidecars``; ``verify_sidecars`` refuses any sidecar the base
-    lacks), so an export of the Cosmos 3.5 Super base carries none; the file served beside the A1a export was placed
+    lacks), so an export of the next-generation Super base carries none; the file served beside the A1a export was placed
     by hand (a byte-copy of another export's) and differs from this helper's output in the image processor class
     (``Qwen2VLImageProcessor`` served vs ``Qwen2VLImageProcessorFast`` from the base's sidecar) and in 17
     explicit-default fields it spells out (``do_*``,
@@ -737,8 +743,8 @@ def maybe_transpose_expert(
 ) -> torch.Tensor | None:  # tensor: [*source_shape], returns: [*want] or None
     """Return ``tensor`` when its shape is ``want``, its (1, 2)-transpose when the two are exact transposes, else None.
 
-    The consolidated checkpoint stores fused expert weights as ``[experts, in, out]`` while the HF module holds
-    ``[experts, out, in]``; only that exact relation is bridged, any other mismatch is left for strict accounting.
+    This adapts only the in-memory HF module: current native experts can already match it, while older
+    input-first checkpoints need the transpose. The base-header projection below owns the disk layout.
     """
     if tuple(tensor.shape) == tuple(want):
         return tensor  # [*want]
@@ -747,10 +753,71 @@ def maybe_transpose_expert(
     return None
 
 
+def hf_expert_tensors(
+    state: Mapping[str, torch.Tensor], base: str
+) -> dict[str, torch.Tensor]:  # state/returns: expert values [E,A,B]
+    """Project fused experts into the real base headers' layout, preserving one checkpoint orientation.
+
+    Non-square heads determine the orientation for every fused expert, including square gate/up matrices.
+    Mixed layouts, unknown shapes and a checkpoint with only square heads have no supported interpretation.
+    Transposed results are views; the shard writer makes only the shard being written contiguous.
+    """
+    source_names = {name for name in state if name.endswith(_FUSED_EXPERT_SUFFIXES)}
+    if not source_names:
+        return {}
+    index_path = os.path.join(base, INDEX_FILE)
+    if os.path.isfile(index_path):
+        weight_map = _read_weight_map(index_path)
+    else:
+        header, _ = safetensors_header(os.path.join(base, "model.safetensors"))
+        weight_map = dict.fromkeys(header, "model.safetensors")
+    # A base subtree the source has no tensor under (Qwen3.5/3.6 ``mtp.*``: Transformers does not build it, so a
+    # trained HF state never carries it) is not the source's to supply; only the source's own subtrees are projected.
+    roots = {name.split(".", 1)[0] for name in state}
+    base_names = {
+        name for name in weight_map if name.endswith(_FUSED_EXPERT_SUFFIXES) and name.split(".", 1)[0] in roots
+    }
+    expected: dict[str, tuple[int, ...]] = {}
+    for shard in sorted({weight_map[name] for name in base_names}):
+        header, _ = safetensors_header(os.path.join(base, shard))
+        for name in base_names:
+            if weight_map[name] == shard and len(header[name]["shape"]) == 3:
+                expected[name] = tuple(header[name]["shape"])
+    if not expected:
+        return {}
+    transpose = _expert_layout_transposed(state, expected)
+    return {name: state[name].transpose(1, 2) if transpose else state[name] for name in expected}  # each [E,A,B]
+
+
+def _expert_layout_transposed(
+    state: Mapping[str, torch.Tensor], expected: Mapping[str, tuple[int, ...]]
+) -> bool:  # state values: [E,A,B]
+    """Resolve one orientation against the same base headers for checkpoint or HF-memory tensors."""
+    source_names = {name for name in state if name.endswith(_FUSED_EXPERT_SUFFIXES)}
+    if source_names != set(expected):
+        raise ConversionError(
+            f"fused MoE expert keys differ from base: missing={sorted(set(expected) - source_names)} "
+            f"unexpected={sorted(source_names - set(expected))}"
+        )
+    orientations: set[bool] = set()
+    for name, want in expected.items():
+        actual = tuple(state[name].shape)
+        if actual == want:
+            if want[1] != want[2]:
+                orientations.add(False)
+        elif actual == (want[0], want[2], want[1]):
+            orientations.add(True)
+        else:
+            raise ConversionError(f"fused MoE expert {name} shape {actual} is not base {want} or its transpose")
+    if len(orientations) != 1:
+        raise ConversionError("fused MoE experts have mixed layouts or no non-square base-header orientation anchor")
+    return orientations.pop()
+
+
 def open_file_reference(payload: BinaryIO) -> str | None:
     """The path through which the file ``payload`` has open can be opened AGAIN as the same inode: ``/proc/self/fd/<fd>`` on Linux
-    (the kernel resolves it to the open file description, whatever the original path names now), else None. Fix round T6r
-    (review thread 524355e746): ``torch.load(mmap=True)`` takes only a path (torch 2.11: "f must be a file path in order to use
+    (the kernel resolves it to the open file description, whatever the original path names now), else None.
+    ``torch.load(mmap=True)`` takes only a path (torch 2.11: "f must be a file path in order to use
     the mmap argument"), so this is how the loader memory-maps exactly the file object the materializer hashed."""
     reference = f"/proc/self/fd/{payload.fileno()}"
     return reference if os.path.exists(reference) else None
@@ -761,7 +828,7 @@ def load_consolidated_state_dict(
 ) -> dict[str, torch.Tensor]:  # values: [*shape]
     """Memory-map one consolidated ``model.pt`` and return its ``net`` state dict (``net_ema`` is tolerated, not used).
 
-    With ``payload`` (fix round T6r, review thread 524355e746) the tensors come from THAT open file object, never from a fresh
+    With ``payload`` the tensors come from THAT open file object, never from a fresh
     resolution of ``model_pt``: the file is memory-mapped through ``open_file_reference`` (``/proc/self/fd/<fd>``, the same inode
     even after the path was replaced by the merge tool's tmp + os.replace), or, where that reference does not exist, read whole
     through the file object (no mmap; the payload is held in memory). ``model_pt`` then only names the file in messages.
@@ -800,12 +867,37 @@ def load_consolidated_state_dict(
     return state_dict  # values: [*shape]
 
 
+def output_torch_dtype(dtype: str | None) -> torch.dtype | None:
+    """The torch dtype of an output dtype name, None for None; ``ConversionError`` names a value outside ``OUTPUT_DTYPES``."""
+    if dtype is None:
+        return None
+    if dtype not in OUTPUT_DTYPES:
+        raise ConversionError(f"output dtype {dtype!r} is not one of {', '.join(OUTPUT_DTYPES)}")
+    import torch
+
+    return getattr(torch, dtype)
+
+
+def cast_state_dict(
+    state_dict: Mapping[str, torch.Tensor], dtype: str | None
+) -> Mapping[str, torch.Tensor]:  # values: [*shape]
+    """The export's tensors: every floating-point tensor cast to ``dtype`` with ``Tensor.to`` (round to nearest even, as
+    the trainer's weight sync casts floating parameters to ``rl.transfer_dtype``), every other tensor unchanged;
+    ``state_dict`` itself when ``dtype`` is None. The cast copies are held in memory (the source stays mapped)."""
+    target = output_torch_dtype(dtype)
+    if target is None:
+        return state_dict
+    return {
+        key: tensor.to(target) if tensor.is_floating_point() else tensor for key, tensor in state_dict.items()
+    }  # values: [*shape]
+
+
 def rewrite_expert_shards(staging_dir: str, tensors: Mapping[str, torch.Tensor]) -> int:  # tensors: [*shape] per key
     """Replace the named tensors inside the saved safetensors shards and return how many were rewritten.
 
     Shards are located through the index when present, else every ``*.safetensors`` file is scanned. Each shard is
     rewritten through a same-directory temporary and renamed, so a crash leaves the previous complete shard. A name
-    that no shard holds raises ``ConversionError``: a silently missing rewrite would ship the HF layout to vLLM.
+    that no shard holds raises ``ConversionError``: a silently missing rewrite would ship noncanonical expert bytes.
     """
     from safetensors.torch import load_file, save_file
 
@@ -822,7 +914,7 @@ def rewrite_expert_shards(staging_dir: str, tensors: Mapping[str, torch.Tensor])
         hit = False
         for name in list(loaded):
             if name in tensors:
-                loaded[name] = tensors[name].to(loaded[name].dtype).contiguous()  # [*checkpoint_shape]
+                loaded[name] = tensors[name].to(loaded[name].dtype).contiguous()  # [*hf_disk_shape]
                 rewritten += 1
                 hit = True
         if hit:
@@ -836,17 +928,38 @@ def rewrite_expert_shards(staging_dir: str, tensors: Mapping[str, torch.Tensor])
     return rewritten
 
 
+def ensure_hf_shard_index(directory: str) -> None:
+    """Normalize Transformers' legal single-file save to the indexed layout the materializer verifies."""
+    index = os.path.join(directory, INDEX_FILE)
+    if os.path.isfile(index):
+        return
+    with os.scandir(directory) as entries:
+        shards = sorted(entry.name for entry in entries if entry.is_file() and entry.name.endswith(".safetensors"))
+    if len(shards) != 1:
+        raise ConversionError(f"an unindexed HF export must hold exactly one safetensors shard, found {shards}")
+    header, _ = safetensors_header(os.path.join(directory, shards[0]))
+    total_bytes = sum(tensor["data_offsets"][1] - tensor["data_offsets"][0] for tensor in header.values())
+    with open(index, "w") as handle:
+        json.dump({"metadata": {"total_size": total_bytes}, "weight_map": dict.fromkeys(header, shards[0])}, handle)
+        handle.write("\n")
+
+
 def overlay_consolidated_onto_hf(
-    ckpt_dir: str, model_id: str, staging_dir: str, payload: BinaryIO | None = None
+    ckpt_dir: str, model_id: str, staging_dir: str, payload: BinaryIO | None = None, dtype: str | None = None
 ) -> str:
     """Overlay ``<ckpt_dir>/model.pt`` onto the HF base ``model_id`` and write an HF directory into ``staging_dir``.
 
     Strict key accounting: after the overlay only ``lm_head.weight`` may be missing or unexpected, and only when the
-    base ties word embeddings. Fused expert tensors are transposed for the in-memory module and written back to the
-    saved shards in the checkpoint layout. Returns ``staging_dir``. Peak memory is the bf16 base plus the transposed
-    expert copies; the mmap'd checkpoint pages are reclaimable. With ``payload`` (an open ``model.pt``; fix round T6r)
+    base ties word embeddings. Fused experts are adapted separately for the in-memory module and the base-header
+    disk layout. Returns ``staging_dir``. Peak memory is the bf16 base plus the transposed
+    expert copies; the mmap'd checkpoint pages are reclaimable. With ``payload`` (an open ``model.pt``)
     the state dict is loaded from that file object, so the caller's identity of the bytes is the identity of what is
-    overlaid, whatever ``<ckpt_dir>/model.pt`` names by the time the load runs.
+    overlaid, whatever ``<ckpt_dir>/model.pt`` names by the time the load runs. With ``dtype`` (``OUTPUT_DTYPES``) every
+    floating-point tensor is cast before the overlay (``cast_state_dict``), so the shards hold ``source.to(dtype)``; the
+    cast copies, not the mapped source, are then in memory.
+
+    The explicit 5GB shard bound preserves indexed exports for larger checkpoints across Transformers versions;
+    smaller single-file exports receive an index derived from the saved safetensors header before strict verification.
     """
     import torch
     from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -857,6 +970,9 @@ def overlay_consolidated_onto_hf(
     )
     state_dict = load_consolidated_state_dict(model_pt, payload)  # values: [*shape]
     _log(f"checkpoint state dict has {len(state_dict)} keys")
+    if dtype is not None:
+        state_dict = dict(cast_state_dict(state_dict, dtype))  # values: [*shape]
+        _log(f"cast every floating-point tensor to {dtype} for the export")
 
     _log(f"loading HF base model {model_id}")
     try:
@@ -865,14 +981,35 @@ def overlay_consolidated_onto_hf(
         model = AutoModelForImageTextToText.from_pretrained(
             model_id, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True
         )
+    expert_disk: dict[str, torch.Tensor] = {}  # values: [E,A,B], base-header layout
+    if any(name.endswith(_FUSED_EXPERT_SUFFIXES) for name in state_dict):
+        from transformers.utils.hub import cached_file
+
+        # Direct overlay callers also accept single-file HF bases; keep a Hub model's loaded revision.
+        revision = getattr(model.config, "_commit_hash", None)
+        header_source = cached_file(
+            model_id, INDEX_FILE, revision=revision, _raise_exceptions_for_missing_entries=False
+        )
+        if header_source is None:
+            header_source = cached_file(model_id, "model.safetensors", revision=revision)
+        if header_source is None:
+            raise ConversionError(f"HF base {model_id} has no indexed or single-file safetensors weights")
+        expert_disk = hf_expert_tensors(state_dict, os.path.dirname(header_source))  # values: [E,A,B]
     params = dict(model.named_parameters())  # values: [*shape]
+    memory_transposed = bool(expert_disk) and _expert_layout_transposed(
+        params, {name: tuple(tensor.shape) for name, tensor in expert_disk.items()}
+    )
     # A trained checkpoint should move these; bitwise equality to the base afterwards is only a warning.
     probe_keys = [k for k in ("lm_head.weight", "model.language_model.norm.weight") if k in state_dict and k in params]
     base_probe = {k: params[k].detach().clone() for k in probe_keys}  # values: [*shape]
 
-    expert_orig: dict[str, torch.Tensor] = {}  # values: [experts,in,out]
     for key in list(state_dict):
-        if ".mlp.experts." in key and key in params:
+        if key in expert_disk:
+            tensor = expert_disk[key]  # [E,A,B], canonical HF disk layout
+            state_dict[key] = (
+                tensor.transpose(1, 2) if memory_transposed else tensor
+            ).contiguous()  # HF-memory [E,B,A] or [E,A,B]
+        elif ".mlp.experts." in key and key in params:
             fixed = maybe_transpose_expert(state_dict[key], tuple(params[key].shape))  # [experts,out,in] or None
             if fixed is None:
                 raise ConversionError(
@@ -880,12 +1017,7 @@ def overlay_consolidated_onto_hf(
                     f"(1,2)-transpose of the model's {tuple(params[key].shape)}"
                 )
             if fixed is not state_dict[key]:
-                expert_orig[key] = state_dict[key]  # [experts,in,out]; the layout the saved shards get back
                 state_dict[key] = fixed  # [experts,out,in]
-    if expert_orig:
-        _log(
-            f"transposed {len(expert_orig)} fused MoE expert tensors for the in-memory overlay (shards keep the checkpoint layout)"
-        )
 
     result = model.load_state_dict(state_dict, strict=False, assign=True)
     tied = bool(getattr(model.config, "tie_word_embeddings", False))
@@ -913,12 +1045,13 @@ def overlay_consolidated_onto_hf(
 
     _log(f"writing HF-format directory: {staging_dir}")
     os.makedirs(staging_dir, exist_ok=True)
-    model.save_pretrained(staging_dir, safe_serialization=True)
+    model.save_pretrained(staging_dir, safe_serialization=True, max_shard_size="5GB")
+    ensure_hf_shard_index(staging_dir)
     AutoProcessor.from_pretrained(model_id).save_pretrained(staging_dir)
-    if expert_orig:
-        rewritten = rewrite_expert_shards(staging_dir, expert_orig)
-        _log(f"rewrote {rewritten} fused MoE expert tensors in the saved shards to the checkpoint layout")
-    del model, state_dict, expert_orig
+    if expert_disk:
+        rewritten = rewrite_expert_shards(staging_dir, expert_disk)
+        _log(f"rewrote {rewritten} fused MoE expert tensors in the base safetensors layout")
+    del model, state_dict, expert_disk
     gc.collect()
     return staging_dir
 
@@ -930,15 +1063,15 @@ def _is_count(value: Any) -> bool:
 
 
 def safetensors_header_shape_error(header: Any) -> str | None:
-    """None when ``header`` has the SHAPE of a safetensors header, else the reason (review R149F-02: any JSON used to be accepted,
+    """None when ``header`` has the SHAPE of a safetensors header, else the reason (any JSON used to be accepted,
     and a tensor entry without ``data_offsets`` escaped as KeyError, an entry that is ``5`` as TypeError, a list header as TypeError
     and ``data_offsets`` = ``["x", "y"]`` as an unprefixed ValueError, out of ``shard_status`` and so out of the materializer's
     preflight and the output verifier). The shape, and only the shape: a JSON object whose entries are objects carrying a string
     ``dtype``, a ``shape`` list of non-negative integers and ``data_offsets`` = two non-negative integers with begin <= end, plus
     an optional ``__metadata__`` object (the safetensors format's string map). Names the first tensor that breaks it. It claims
-    no more than the shape (review R149G-01): the dtype names, string metadata values, contiguous offsets and the byte count of
+    no more than the shape: the dtype names, string metadata values, contiguous offsets and the byte count of
     each tensor are the pinned reader's verdict, ``safetensors_reader_error``, which the materializer's preflight asks for every
-    base shard (fix round T6j)."""
+    base shard."""
     if not isinstance(header, dict):
         return f"the header is {describe_json_value(header)}, not a JSON object"
     for name, entry in header.items():
@@ -990,8 +1123,7 @@ def safetensors_header(path: str) -> tuple[dict[str, Any], int]:
 def shard_status(path: str, expect_keys: set[str] | None = None) -> str | None:
     """Return None when ``path`` is a safetensors file whose header has the shape, whose size is 8 + header + data and which
     holds exactly ``expect_keys``, else the reason. Cheap checks, not a validation of the format's semantics: that is
-    ``safetensors_reader_error`` (the pinned reader), which the materializer's preflight runs after this on every base shard
-    (fix round T6j)."""
+    ``safetensors_reader_error`` (the pinned reader), which the materializer's preflight runs after this on every base shard."""
     if not os.path.isfile(path):
         return f"{path} does not exist"
     try:
@@ -1061,7 +1193,7 @@ def sync_sidecars(base: str, out: str) -> dict[str, list[str]]:
     """Make ``out``'s sidecars EXACTLY the base's: copy every base sidecar verbatim, remove every one the base lacks.
 
     Idempotent; ``config.json``, the shards and the index are never touched; every file lands through a temporary and a
-    replace, the template directory through a staged copy and renames (fix round T6m: a recovery never half-writes). Returns
+    replace, the template directory through a staged copy and renames (a recovery never half-writes). Returns
     ``{"copied", "removed"}``.
     """
     copied, removed = [], []
@@ -1078,7 +1210,7 @@ def sync_sidecars(base: str, out: str) -> dict[str, list[str]]:
     for name in SIDECAR_DIRS:
         src, dst = os.path.join(base, name), os.path.join(out, name)
         if os.path.isdir(src):
-            # Through a staged copy and renames (fix round T6m): the directory is never absent or half-written in ``out``.
+            # Through a staged copy and renames: the directory is never absent or half-written in ``out``.
             part, replaced = dst + ".copying", dst + ".replaced"
             for leftover in (part, replaced):
                 if os.path.isdir(leftover):
@@ -1101,7 +1233,7 @@ def verify_sidecars(out: str, base: str, *, unified_chat_template: bool = False)
     ``unified_chat_template`` the ruled exceptions are the two template files (``UNIFIED_TEMPLATE_FILES``): checked by
     ``_verify_unified_file`` instead of byte identity and listed under ``sidecars_unified_chat_template``; and the
     ``additional_chat_templates/`` directory is refused, in the base and in the export, by the helper the preflight uses
-    (``unified_template_directory_conflict``: whatever it holds; fix round T6f)."""
+    (``unified_template_directory_conflict``: whatever it holds)."""
     n = 0
     unified: list[str] = []
     for name in SIDECAR_FILES:
@@ -1117,7 +1249,7 @@ def verify_sidecars(out: str, base: str, *, unified_chat_template: bool = False)
                 raise ConversionError(f"verify: {dst} differs from base {src}")
             if unified_chat_template and name == "chat_template.jinja":
                 # The tokenizer loader prefers this file over tokenizer_config.json: under the option it may exist only
-                # with the canonical text (fix round T6e).
+                # with the canonical text.
                 with open(dst, encoding="utf-8") as handle:
                     if handle.read() != canonical_processor_template(base):
                         raise ConversionError(
@@ -1133,7 +1265,7 @@ def verify_sidecars(out: str, base: str, *, unified_chat_template: bool = False)
     for name in SIDECAR_DIRS:
         src, dst = os.path.join(base, name), os.path.join(out, name)
         if unified_chat_template:
-            # ONE rule with the preflight (fix round T6f): the directory is refused whatever it holds, base and export.
+            # ONE rule with the preflight: the directory is refused whatever it holds, base and export.
             for role, root in (("base", base), ("export", out)):
                 record = unified_template_directory_conflict(root, name)
                 if record is not None:
@@ -1227,20 +1359,25 @@ def verify_with_torch(
     compare_base: bool = True,
     unified_chat_template: bool = False,
     payload: BinaryIO | None = None,
+    dtype: str | None = None,
 ) -> dict[str, Any]:
     """Run-time-relevant checks on the OUTPUT directory: config identity with the base, on-disk expert layout equal to
-    the checkpoint layout, EVERY tensor of ``model.pt`` bitwise equal to its shard tensor (with per-tensor sha256
+    the canonical base-header projection, EVERY projected ``model.pt`` tensor bitwise equal to its shard tensor (with sha256
     digests kept in the report), optionally which tensors are bitwise equal to the base's, and the processor /
     tokenizer identity ``build_vllm_teacher`` demands (processor type, chat templates, full vocabulary, special ids,
     image and video processor dicts).
 
-    With ``payload`` (fix round T6t, review thread 524355e746) the checkpoint tensors come from THAT open file object
+    With ``payload`` the checkpoint tensors come from THAT open file object
     (``load_consolidated_state_dict``; the same one the materializer hashed under its lock and the overlay consumed), never
     from a fresh resolution of ``model_pt``: a path replaced by the merge tool meanwhile can neither fail a correct build
     nor pass a wrong one. Without it the path is loaded, for standalone callers.
 
+    With ``dtype`` (the export's output dtype) the reference of every floating-point tensor is ``source.to(dtype)``,
+    computed here with ``Tensor.to`` and not through the producer's ``cast_state_dict``, so a wrong cast in the overlay
+    fails this check; the per-tensor digests are of that reference, i.e. of what the shards must hold.
+
     The earlier single-tensor probe (``model.language_model.norm.weight``) was the one tensor a bf16 run does not move,
-    so it passed against the base too (review R125-D-09 / B-04); the full comparison runs before any caller deletes
+    so it passed against the base too; the full comparison runs before any caller deletes
     ``model.pt``. Dense checkpoints have no expert layout to check. The base's weight index, not absence in a possibly
     incomplete checkpoint, determines whether expert tensors are required. The caller applies its configured
     tensor-count floor; this check instead requires exact output/checkpoint key equality.
@@ -1250,6 +1387,7 @@ def verify_with_torch(
     from transformers import AutoConfig, AutoProcessor
 
     report: dict[str, Any] = {}
+    target = output_torch_dtype(dtype)
     config, base_config = AutoConfig.from_pretrained(out), AutoConfig.from_pretrained(base)
     if config.architectures != base_config.architectures or config.model_type != base_config.model_type:
         raise ConversionError(
@@ -1279,20 +1417,22 @@ def verify_with_torch(
     base_has_experts = any(".mlp.experts." in key for key in _read_weight_map(os.path.join(base, INDEX_FILE)))
     if base_has_experts and not expert_keys:
         raise ConversionError(f"verify: no fused MoE expert tensors in {model_pt} (base {base} contains experts)")
+    expert_disk = hf_expert_tensors(state_dict, base)  # values: [E,A,B], same projection as the writer
     step = max(1, len(expert_keys) // n_expert_samples)
     checked = 0
     for key in expert_keys[::step][:n_expert_samples]:
         shard = os.path.join(out, weight_map[key])
         with safe_open(shard, framework="pt") as handle:
             disk_shape = list(handle.get_slice(key).get_shape())
-        if disk_shape != list(state_dict[key].shape):
+        expected_shape = list(expert_disk.get(key, state_dict[key]).shape)
+        if disk_shape != expected_shape:
             raise ConversionError(
-                f"verify: {shard}: expert {key} shape {disk_shape} != checkpoint shape {list(state_dict[key].shape)}; "
+                f"verify: {shard}: expert {key} shape {disk_shape} != checkpoint shape projected to base {expected_shape}; "
                 f"the vLLM layout rewrite did not land"
             )
         checked += 1
     report["expert_shape_checks"] = checked
-    # Every tensor of the checkpoint against the shard that holds it, shard by shard, bitwise; the digests stay.
+    # Every canonical checkpoint tensor against its shard, bitwise; expert views share the writer's projection.
     digests: dict[str, str] = {}
     unequal: list[str] = []
     by_shard: dict[str, list[str]] = {}
@@ -1303,7 +1443,9 @@ def verify_with_torch(
         with safe_open(shard, framework="pt") as handle:
             for key in sorted(keys):
                 disk = handle.get_tensor(key)  # [*shape]
-                expected = state_dict[key]  # [*shape]
+                expected = expert_disk.get(key, state_dict[key])  # [*hf_disk_shape]
+                if target is not None and expected.is_floating_point():
+                    expected = expected.to(target)  # [*hf_disk_shape] the export's contract: source.to(dtype)
                 if (
                     tuple(disk.shape) != tuple(expected.shape)
                     or disk.dtype != expected.dtype
@@ -1312,11 +1454,14 @@ def verify_with_torch(
                     unequal.append(key)
                 digests[key] = tensor_sha256(expected)
     if unequal:
+        cast = f" cast to {dtype}" if dtype is not None else ""
         raise ConversionError(
-            f"verify: {len(unequal)} of {len(state_dict)} tensors differ bitwise between {model_pt} and the shards under "
-            f"{out}; each listed tensor differs bitwise from the checkpoint: {unequal[:10]}"
+            f"verify: {len(unequal)} of {len(state_dict)} tensors differ bitwise between {model_pt}{cast} and the shards "
+            f"under {out}; each listed tensor differs bitwise from the checkpoint{cast}: {unequal[:10]}"
         )
     report["bitwise_equal_tensors"] = len(digests)
+    if dtype is not None:
+        report["dtype"] = dtype
     report["tensor_sha256"] = digests
     # The classic probe name is kept for readers of older markers; it now names the whole comparison.
     report["bitwise_probe"] = "all_tensors"
@@ -1332,7 +1477,9 @@ def verify_with_torch(
             with safe_open(os.path.join(base, shard_name), framework="pt") as handle:
                 for key in sorted(keys):
                     reference = handle.get_tensor(key)  # [*shape]
-                    expected = state_dict[key]  # [*shape] (the checkpoint layout, as the base's)
+                    expected = expert_disk.get(key, state_dict[key])  # [*hf_disk_shape], as the base's
+                    if target is not None and expected.is_floating_point():
+                        expected = expected.to(target)  # [*hf_disk_shape] what the export holds
                     compared += 1
                     if (
                         tuple(reference.shape) == tuple(expected.shape)
@@ -1344,7 +1491,7 @@ def verify_with_torch(
         report["tensors_equal_to_base"] = len(equal_to_base)
         report["tensors_equal_to_base_names"] = equal_to_base
         report["tensors_moved_vs_base"] = compared - len(equal_to_base)
-    del state_dict
+    del state_dict, expert_disk
 
     # Shared-vocabulary identity (config/build.py) must hold or build_vllm_teacher refuses the teacher: processor type,
     # tokenizer chat_template (exact string), full vocab, the special-id fields, component types and to_dict().

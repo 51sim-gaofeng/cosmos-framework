@@ -23,15 +23,15 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from cosmos_framework.data.generator.augmentors.text_tokenizer import _SYSTEM_PROMPT_AV_JOINT_CAMERA_LIDAR_TRANSFER
-from cosmos_framework.data.generator.multiview.camera_attributes import CAMERA_VIEW_MAPPING
+from cosmos_framework.datasets.generator.augmentors.text_tokenizer import _SYSTEM_PROMPT_AV_JOINT_CAMERA_LIDAR_TRANSFER
+from cosmos_framework.datasets.generator.multiview.camera_attributes import CAMERA_VIEW_MAPPING
 from cosmos_framework.inference import inference
 from cosmos_framework.inference import multiview_causal as causal_entry
 from cosmos_framework.inference.args import OmniSampleArgs, OmniSampleOverrides
 from cosmos_framework.inference.common.args import CheckpointType, ConfigFileType, SampleOutputs
 from cosmos_framework.inference.inference import OmniInference, SampleDataset
-from cosmos_framework.model.generator.tokenizers.lidar.range_projection import LidarRangeProjectionConfig
-from cosmos_framework.utils.misc import TrainingTimer
+from cosmos_framework.data.tokenizer.lidar.range_projection import LidarRangeProjectionConfig
+from cosmos_framework.runtime.profiling.timers import TrainingTimer
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -157,7 +157,7 @@ def test_shared_pipeline_dispatches_before_bidirectional_branches(tmp_path: Path
     config = _model_config(_SIM_AUTO_CONFIG if causal else _TRANSFER_AUTO_CONFIG)
     sample = _sample(tmp_path, config, joint=joint)
     pipe = _dispatch_pipe(config)
-    result = OmniInference.generate_batch(cast(OmniInference, pipe), [sample], {}, save_outputs=False)
+    result = OmniInference._generate_batch(cast(OmniInference, pipe), [sample], {}, save_outputs=False)
     assert result == (["causal"] if causal else ["joint-bidi" if joint else "rgb-bidi"])
     assert pipe._generate_causal_multiview_batch.called is causal
     if causal:
@@ -175,10 +175,10 @@ def test_causal_dispatch_precedes_the_caption_chunk_refusal(tmp_path: Path, caus
     sample = _sample(tmp_path, config, captions=False)
     pipe = _dispatch_pipe(config)
     if causal:
-        assert OmniInference.generate_batch(cast(OmniInference, pipe), [sample], {}) == ["causal"]
+        assert OmniInference._generate_batch(cast(OmniInference, pipe), [sample], {}) == ["causal"]
     else:
         with pytest.raises(NotImplementedError, match="caption-chunk path"):
-            OmniInference.generate_batch(cast(OmniInference, pipe), [sample], {})
+            OmniInference._generate_batch(cast(OmniInference, pipe), [sample], {})
         pipe._generate_causal_multiview_batch.assert_not_called()
 
 
@@ -208,7 +208,7 @@ def test_sample_dataset_leaves_causal_batches_to_the_causal_sampler(
 def test_diffusion_cache_is_not_installed_on_causal_multiview_replay(
     monkeypatch: pytest.MonkeyPatch, causal: bool, enabled: bool
 ) -> None:
-    from cosmos_framework.model.generator.mot import diffusion_cache
+    from cosmos_framework.inference.optimization import diffusion_cache
 
     install = MagicMock()
     info = MagicMock()
@@ -396,6 +396,8 @@ def test_generate_batch_runs_the_causal_frontend_end_to_end(
         benchmark=True,
         warmup=0,
         keep_going=False,
+        enable_cpu_offload=False,
+        enable_layerwise_offload=False,
         use_separate_pipeline_vision_decode_gpu=False,
         checkpoint_type=CheckpointType.HF,
         config_file_type=ConfigFileType.MODULE,

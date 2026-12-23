@@ -90,7 +90,7 @@ def local_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         rollout, gateway = Rollout(), Gateway("sim")
         evaluation_enabled = recipe.validation.enabled if evaluation is None else evaluation
         evaluation_gateway = Gateway("eval_sim") if evaluation_enabled else None
-        from cosmos_framework.utils.lazy_config import instantiate
+        from cosmos_framework.configs.core import instantiate
         from cosmos_framework.posttrain.control.buffer import ExperienceBuffer
         from cosmos_framework.posttrain.roles.reward.worker import RewardWorker
 
@@ -324,7 +324,7 @@ def test_online_reporting_failure_does_not_block_training(
 
 @pytest.fixture
 def one_logger_sink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Replace only the SDK transport; the adapter and i4 counters/timers remain real."""
+    """Replace only the SDK transport; the adapter and trainer counters/timers remain real."""
     sinks = []
 
     def create_client(config):
@@ -366,7 +366,7 @@ def one_logger_sink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize("hook", ["__init__", "on_app_start"])
 def test_telemetry_startup_failure_closes_client_before_model_setup(local_run, one_logger_sink, monkeypatch, hook):
-    from cosmos_framework.utils.one_logger.one_logger_utils import OneLoggerUtils
+    from cosmos_framework.runtime.launch.one_logger.one_logger_utils import OneLoggerUtils
 
     config, _, _, allocated = local_run
     failure = RuntimeError(f"injected telemetry {hook} failure after client creation")
@@ -565,7 +565,7 @@ def test_checkpoint_location_is_captured_before_later_save_and_delayed_delivery(
 def test_partial_initialization_error_survives_bounded_pending_sdk_finish(
     local_run, one_logger_sink, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cosmos_framework.utils.one_logger.one_logger_utils import OneLoggerUtils
+    from cosmos_framework.runtime.launch.one_logger.one_logger_utils import OneLoggerUtils
     from cosmos_framework.posttrain.control import lifecycle
 
     config, _, _, allocated = local_run
@@ -581,8 +581,8 @@ def test_partial_initialization_error_survives_bounded_pending_sdk_finish(
         observers.append(result)
         return result
 
-    def fail_after_client(self, sdk_config):
-        initialize(self, sdk_config)
+    def fail_after_client(self, sdk_config, **kwargs):
+        initialize(self, sdk_config, **kwargs)
         finish = self.one_logger.finish
 
         def blocked_finish():

@@ -3,7 +3,7 @@
 
 """Multiview WSM inference: camera batch assembly, caption chunks, and output layout.
 
-Shared pixel operations remain in ``cosmos_framework.utils.generator.multiview``.
+Shared pixel operations remain in ``cosmos_framework.data.generator.processors.multiview``.
 RGB-only generation dispatches here; joint RGB/LiDAR generation uses
 ``inference.lidar_transfer`` with the same camera order.
 """
@@ -19,35 +19,35 @@ from typing import Any
 
 import torch
 
-from cosmos_framework.data.generator.augmentors.text_tokenizer import (
+from cosmos_framework.datasets.generator.augmentors.text_tokenizer import (
     _SYSTEM_PROMPT_AV_MULTIVIEW_TRANSFER,
     _SYSTEM_PROMPTS,
 )
-from cosmos_framework.data.generator.multiview.camera_attributes import CAMERA_ATTRIBUTES, CAMERA_VIEW_MAPPING
-from cosmos_framework.data.generator.multiview.caption_chunks import (
+from cosmos_framework.datasets.generator.multiview.camera_attributes import CAMERA_ATTRIBUTES, CAMERA_VIEW_MAPPING
+from cosmos_framework.datasets.generator.multiview.caption_chunks import (
     MultiviewCaptionChunk,
     caption_chunk_frame_count,
     load_multiview_caption_chunks,
 )
-from cosmos_framework.data.generator.multiview.caption_format import (
+from cosmos_framework.datasets.generator.multiview.caption_format import (
     DEFAULT_CAPTION_PREFIXES,
     first_caption_paragraph,
     format_multiview_caption,
     format_separate_view_captions,
     format_view_caption,
 )
-from cosmos_framework.data.generator.sequence_packing import SequencePlan
+from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 from cosmos_framework.inference.args import ConditionVisionMode, OmniSampleArgs
-from cosmos_framework.inference.common.args import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
+from cosmos_framework.inference.common.args import IMAGE_EXTENSIONS, MAX_SEED, VIDEO_EXTENSIONS
 from cosmos_framework.inference.common.multiview_captions import exported_caption_task
 from cosmos_framework.inference.vision import load_conditioning_image_pixels, load_conditioning_video
-from cosmos_framework.model.generator.mot.replica_partition import ReplicaPartitioner, WorkUnit
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
-from cosmos_framework.model.generator.reasoner.qwen3_vl.utils import _SYSTEM_PROMPT_TRANSFER
+from cosmos_framework.data.generator.conditioning.replica_partition import ReplicaPartitioner, WorkUnit
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
+from cosmos_framework.data.reasoner.processors.qwen3_vl import _SYSTEM_PROMPT_TRANSFER
 
 # Shared pixel-maths helpers — present after the next release sync.
 # These imports will fail until the release that ships the full shared module; see module docstring.
-from cosmos_framework.utils.generator.multiview import (
+from cosmos_framework.data.generator.processors.multiview import (
     build_camera_major_video,
     decode_multiview_latent_per_view,
     generated_multiview_condition_frames,
@@ -341,7 +341,7 @@ def get_multiview_sample_data(
     return batch
 
 
-# --- MADS caption-chunk generation ------------------------------------------------
+# --- multiview caption-chunk generation ------------------------------------------------
 #
 # Ported from the reference implementation (`_MultiviewCaptionChunk`, `_load_multiview_caption_chunks`,
 # `_generate_multiview_caption_chunks_batch`). Before this existed, cosmos-framework
@@ -362,7 +362,7 @@ def get_multiview_sample_data(
 # well-formed video.
 #
 # The previous local parser accepted only the legacy style-keyed list. Every caption file in the
-# MADS eval bundles is a ``caption_structured`` object, so it raised
+# multiview eval bundles is a ``caption_structured`` object, so it raised
 #   ValueError: Expected multiview caption JSON to contain a list, got dict.
 # on all 1100 of them, and no multiview caption-chunk run against those bundles was possible.
 
@@ -481,7 +481,7 @@ def generate_multiview_caption_chunks(
     debug_save: Any = None,
     per_view_captions: bool = False,
 ) -> MultiviewCaptionChunksOutput:
-    """Run chunkwise multiview generation driven by a MADS caption file.
+    """Run chunkwise multiview generation driven by a multiview caption file.
 
     Each chunk replaces the prompt with that chunk's caption, generates
     ``num_video_frames_per_chunk`` frames seeded at ``base_seed + chunk.index``, and
@@ -548,7 +548,7 @@ def generate_multiview_caption_chunks(
     # Captions are written against a fixed frame span, so the span decides the chunk length and
     # `num_frames` does not apply here. Deriving it -- rather than falling back to num_frames, or
     # to the generic 93-frame transfer chunk the arg defaults used to supply -- is what makes this
-    # agree with the reference implementation: for the MADS bundles, whose captions all cover 0-300, it gives 297.
+    # agree with the reference implementation: for the multiview bundles, whose captions all cover 0-300, it gives 297.
     # A wrong count generates a different amount of video from the same caption and raises nothing.
     chunk_frame_count = sample_args.num_video_frames_per_chunk or caption_chunk_frame_count(
         caption_chunks,
@@ -624,7 +624,8 @@ def generate_multiview_caption_chunks(
                 "prompt": chunk.prompt,
                 "num_frames": chunk_frame_count,
                 "condition_frame_indexes_vision": condition_frame_indexes,
-                "seed": base_seed + chunk.index,
+                # Wrap so a seed near the top of the accepted range stays valid for later chunks.
+                "seed": (base_seed + chunk.index) % (MAX_SEED + 1),
             },
         )
         chunk_data_batch = get_multiview_sample_data(

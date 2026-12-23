@@ -10,11 +10,8 @@ safetensors experts with task arithmetic:
 W_merged = W_base + sum(lambda_t * (W_expert_t - W_base))
 ```
 
-The base checkpoint remains the original hard-coded path in the script:
-
-```text
-/path/to/shared-storage
-```
+Before merging, set `RL` in [merge_experts.py](merge_experts.py) to the directory containing
+`checkpoints/cosmos3-nano-reasoner`.
 
 Every base and expert directory must contain `model.safetensors.index.json` and
 the referenced safetensors shards. All checkpoints must have identical weight
@@ -154,7 +151,7 @@ timestamped report under the job output dir, so run `--validate-rows` on one ran
 script above with `--dp-world`) rather than on the training allocation. `--allow-empty-assistant` accepts assistant
 turns whose body is empty (only `<|im_end|>` supervised), which the validator refuses by default.
 
-The held-out census (the setup's `require_disjoint_datasets`, thread b9b8f14577) needs both splits in one run:
+The held-out census (the setup's `require_disjoint_datasets`) needs both splits in one run:
 `--split all` (the default, and what the entry's `--validate-rows` uses) applies it; `--split validation` alone prints
 `validation: held-out census not run (the train split was not loaded in this run; use --split all ...)`, leaves
 `held_out_census` at `null` in the summary and can exit 0 for a split the setup would refuse. Use `--split all`
@@ -171,3 +168,11 @@ launchers, `tests/gr00t_parity_cli.py` and `tests/gr00t_train_parity_cli.py`, no
 python -m cosmos_framework.posttrain.scripts.export_gr00t_checkpoint \
   --base nvidia/GR00T-N1.7-DROID --posttrain-ckpt $CKPT/iter_000100 --out $OUT/export
 ```
+
+## Public multimodal SFT subset
+
+`prepare_sft_llava.py` materializes a revision-pinned LLaVA instruction subset with local images,
+conversation JSONL, disjoint train/validation image sets and a source/checksum manifest. See
+[prepare_sft_llava.py](prepare_sft_llava.py) for the pinned revision. Run
+`python -m cosmos_framework.posttrain.scripts.prepare_sft_llava --help` for the available options.
+The preparer refuses a non-empty output directory.

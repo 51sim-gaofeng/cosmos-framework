@@ -41,10 +41,8 @@ class SimRole(Protocol):
     against a handle whose remote actor was never constructed. Validate by CALLING
     :meth:`probe`; see :func:`validate_sim_role`.
 
-    **ROBOLAB IS EXPLICITLY OUT OF THIS CONTRACT until phase 3.**
-    ``the external simulator environment body`` hands its whole loop to ``robolab.eval.runner.run_evaluation``
-    through a ``client_factory``; that package is not in this repo, not vendored, not
-    installed, and has no stub, so nobody here can say whether it could satisfy this.
+    RoboLab evaluation uses this surface through the shared collector/gateway, with
+    native environment execution implemented under ``embodied/sims/robolab/``.
     """
 
     def probe(self) -> dict[str, Any]:
@@ -223,7 +221,7 @@ def validate_sim_role(role: Any, *, expect: SimCapabilities) -> SimCapabilities:
     ``backend``           EQUAL. A different engine is a different experiment.
     ``embodiment``        EQUAL. The silent one: same ``action_dim``, different joints.
     ``max_lanes``         role >= expect. The role's is a CEILING, expect's is a demand --
-                          and for b1k the ceiling is 1, carrying round 4's measured tiling
+                          and for b1k the ceiling is 1, carrying the measured tiling
                           refusal (V=2 scored 0/316 where V=1 scored 5/40). This turns that
                           refusal from a scene-build-time raise into a bind-time one.
     ``proprio_width``     role >= expect. Same direction and the same reason

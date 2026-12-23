@@ -41,7 +41,7 @@ def _tiny():
     from cosmos_framework.posttrain.data.packer import init_data_packer
 
     model = GPT2LMHeadModel(GPT2Config(n_layer=2, n_head=2, n_embd=32, vocab_size=50257, n_positions=64)).eval()
-    packer = init_data_packer("gpt2")  # shaping seam; owns the tokenizer (design 2026-07-28)
+    packer = init_data_packer("gpt2")  # shaping seam; owns the tokenizer
     return model, packer
 
 
@@ -363,7 +363,9 @@ def test_seq_mean_modes_normalize_over_the_DP_GLOBAL_sequence_count(monkeypatch,
         def fake(tensor, op=None):
             calls.append(op)
             if tensor.dtype is torch.int32:
-                return  # raise_if_any_rank_failed's flag: leave it 0 == no rank reported a failure
+                if tensor.numel() == 2:  # [any input, any error]
+                    tensor[0] |= int(peer_count > 0)
+                return  # Neither rank reports a validation failure.
             tensor.fill_(float(peer_count if op is dist.ReduceOp.MAX else dp_mean_n_units))
 
         monkeypatch.setattr(dist, "is_initialized", lambda: True)

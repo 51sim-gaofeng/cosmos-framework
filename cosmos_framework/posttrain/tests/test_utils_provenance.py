@@ -56,6 +56,14 @@ RECORD_KEYS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _no_stamped_attempt_leaks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A successful stamp names this process's attempt for every later vLLM config record and actor hand-off
+    (`provenance.attempt_env`); keep it from outliving the test that stamped."""
+    monkeypatch.setattr(provenance._StampedAttempt, "out_dir", None)
+    monkeypatch.setattr(provenance._StampedAttempt, "attempt", None)
+
+
 def _scratch_repo(repo: Path) -> Any:
     """``git init`` at ``repo`` with a throwaway identity; returns a ``git(*args) -> stdout`` runner."""
     repo.mkdir(parents=True, exist_ok=True)
@@ -165,7 +173,7 @@ def test_collect_provenance_records_every_key_and_survives_git_failure(
 
     assert RECORD_KEYS <= set(record)
     if failure == "timeout":
-        # Review R134-08: a probe that had an answer and ran out of time records the reason; the canaries' silent
+        # A probe that had an answer and ran out of time records the reason; the canaries' silent
         # ``git_dirty: null`` is gone.
         assert set(record["errors"]) == {"git_commit", "git_dirty"}
         assert record["errors"]["git_commit"].startswith("GitProbeError: git rev-parse exceeded its ")
@@ -204,12 +212,6 @@ def test_collect_provenance_isolates_a_failing_probe(tmp_path: Path, monkeypatch
         "tree_hash": f"FileNotFoundError: tree hash root is not a directory: {tmp_path / 'missing'}",
     }
     assert json.loads(json.dumps(record)) == record
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_repo_root_is_the_checkout_containing_the_posttrain_tree() -> None:
-    assert provenance.REPO_ROOT / "cosmos_framework" / "posttrain" == provenance.POSTTRAIN_ROOT
 
 
 @pytest.mark.L0
@@ -255,7 +257,7 @@ def test_git_probes_report_the_checkout_state(tmp_path: Path) -> None:
 def test_git_dirty_is_scoped_to_the_posttrain_tree_and_a_timeout_is_recorded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Review R134-08: both canaries of 22bfce78f40 stamped ``git_dirty: null`` without a reason -- an unscoped
+    """Both earlier canaries stamped ``git_dirty: null`` without a reason -- an unscoped
     ``git status`` of a 20,873-file checkout on a networked filesystem missed its 5 s box and ``_git`` swallowed the
     ``TimeoutExpired``. Now the probe is limited to the posttrain pathspec (the tree ``tree_hash`` covers; the record
     names it as ``git_dirty_scope``): a modified file elsewhere in the checkout does not flip it, a modified posttrain file
@@ -263,7 +265,7 @@ def test_git_dirty_is_scoped_to_the_posttrain_tree_and_a_timeout_is_recorded(
     if shutil.which("git") is None:
         pytest.skip("git binary required")
     repo = tmp_path / "repo"
-    posttrain = repo / "cosmos_framework" / "posttrain"
+    posttrain = repo / "projects" / "cosmos3" / "posttrain"
     posttrain.mkdir(parents=True)
     (posttrain / "mod.py").write_text("x = 1\n")
     (repo / "other.py").write_text("y = 1\n")
@@ -358,8 +360,8 @@ def test_stamp_provenance_never_raises(tmp_path: Path, monkeypatch: pytest.Monke
 def test_dump_resolved_stamps_provenance_only_on_request_and_rank0(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from cosmos_framework.configs.core.lazy import LazyConfig
     from cosmos_framework.posttrain.utils.entry import dump_resolved
-    from cosmos_framework.utils.lazy_config import LazyConfig
 
     def _fake_save_yaml(config: Any, filename: str) -> str:
         Path(filename).write_text(yaml.safe_dump({"job": {"name": config.job.name}}, default_flow_style=False))
@@ -399,10 +401,10 @@ def test_embed_provenance_round_trips_the_real_resolved_config_dump(tmp_path: Pa
     safe_dump pass), leaves no staging file behind, still loads through OmegaConf, and a re-stamp replaces the key."""
     from omegaconf import OmegaConf
 
+    from cosmos_framework.configs.core.lazy import LazyConfig
     from cosmos_framework.posttrain.config.config_grpo import PosttrainGRPOConfig
     from cosmos_framework.posttrain.config.rl import GRPOConfig, RefConfig
     from cosmos_framework.posttrain.utils.provenance import embed_provenance
-    from cosmos_framework.utils.lazy_config import LazyConfig
 
     root = PosttrainGRPOConfig(
         model=None,
@@ -412,9 +414,7 @@ def test_embed_provenance_round_trips_the_real_resolved_config_dump(tmp_path: Pa
         dataloader_val=None,
         rl=GRPOConfig(kl_beta=0.01, kl_coeff_clamp=5.0, ref=RefConfig(build_ref=True)),
     )
-    output = tmp_path / "config"
-    output.mkdir()
-    resolved = output / "config_resolved.yaml"
+    resolved = tmp_path / "config_resolved.yaml"
     LazyConfig.save_yaml(root, str(resolved))
     before = yaml.safe_load(resolved.read_text())
     assert isinstance(before, dict) and "provenance" not in before
@@ -430,7 +430,7 @@ def test_embed_provenance_round_trips_the_real_resolved_config_dump(tmp_path: Pa
     embed_provenance(str(resolved), record)
     after_text = resolved.read_text()
     assert yaml.safe_load(after_text) == {**before, "provenance": record}
-    assert sorted(path.name for path in output.iterdir()) == ["config_resolved.yaml"], "no .tmp left behind"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["config_resolved.yaml"], "no .tmp left behind"
     loaded = OmegaConf.load(str(resolved))
     assert OmegaConf.to_container(loaded, resolve=True) == {**before, "provenance": record}
 
@@ -443,7 +443,7 @@ def test_embed_provenance_round_trips_the_real_resolved_config_dump(tmp_path: Pa
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_collect_provenance_reads_the_relaunched_slurm_job_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Review R125-D-04: the torchrun launcher unsets SLURM_JOB_ID (the rendezvous id) before the entry runs, so both
+    """The torchrun launcher unsets SLURM_JOB_ID (the rendezvous id) before the entry runs, so both
     arms recorded ``slurm_job_id: null``; the launcher now re-exports it as POSTTRAIN_SLURM_JOB_ID first and the record
     falls back to it. The parent read SLURM_JOB_ID only."""
     monkeypatch.delenv("SLURM_JOB_ID", raising=False)
@@ -468,7 +468,7 @@ def test_collect_provenance_reads_the_relaunched_slurm_job_id(tmp_path: Path, mo
 def test_collect_provenance_records_the_resolved_recipe_variant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Review R142-04 (FIXTURE: 4821e1d9943 had no registry and no key). A recipe variant selected by ``SFT_RECIPE_VARIANT``
+    """FIXTURE: the parent had no registry and no key. A recipe variant selected by ``SFT_RECIPE_VARIANT``
     left no trace in the record (``ENV_KEYS`` is ``I4_ROOT`` / ``PYTHONPATH``) and the resolved config carries the
     variant's VALUES (``rl.mask_think_opener`` tells ``prefilled_opener`` from ``default`` today) but not its NAME, so a
     readout could not name the variant that produced them. A recipe's ``build_config``

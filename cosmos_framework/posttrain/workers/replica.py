@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
-"""Multi-replica WorkerGroup backend + inter-replica communicator (DESIGN §1.1, §2.4).
+"""Multi-replica WorkerGroup backend + inter-replica communicator.
 
 Validates that a WorkerGroup grows from "1 body / 1 actor" to "N replicas (each a Ray
 actor) + an explicit, optional inter-replica communicator" **without changing the
@@ -9,9 +8,9 @@ recipe call or the Handle contract**.
 
 - N replica actors, each holds a body copy (v0.5: replica = 1 actor; the intra-replica
   TP/PP/CP mesh is a separate axis, kept at 1 here).
-- A per-method **dispatch** (minimal stand-in for §2.4): selected methods aggregate compact
+- A per-method **dispatch** (minimal stand-in for full dispatch): selected methods aggregate compact
   per-execution-replica results; other calls retain their per-cell handles.
-- The **Communicator** is a first-class object (DESIGN §1.1). v0.5: driver-coordinated
+- The **Communicator** is a first-class object. v0.5: driver-coordinated
   all-reduce (gather→reduce) under single-controller — validates the seam.
   TODO(v1+): real peer-to-peer NCCL/gloo collective inside the step (e.g.
   ray.util.collective), no driver involvement; intra-replica mesh; weight-broadcast.
@@ -43,7 +42,7 @@ class _Replica:
 
 
 class Communicator:
-    """Explicit inter-replica communicator (DESIGN §1.1). v0.5: driver-coordinated."""
+    """Explicit inter-replica communicator. v0.5: driver-coordinated."""
 
     def __init__(self, actors: list):
         self.actors = actors
@@ -83,6 +82,7 @@ class Communicator:
         # TODO(v1+): real collective (NCCL/gloo) among replicas; no driver gather
 
 
+
 def _metric_values_equal(left: Any, right: Any) -> bool:
     """Exact recursive equality for already-global metric reports, including tensors."""
     if type(left) is not type(right):
@@ -120,6 +120,8 @@ def _shard(seq, n):
 class ReplicaBackend:
     """WorkerGroup backend: N replica actors + a Communicator. Same `submit` interface
     as the local/ray backends, so the WG/recipe/Handle contract is unchanged."""
+
+    supports_manual_gc: bool = False  # This backend has no worker GC lifecycle contract.
 
     def __init__(self, body: Any, replicas: int, dp_methods=("train",), reduce_op: str = "mean"):
         if not ray.is_initialized():

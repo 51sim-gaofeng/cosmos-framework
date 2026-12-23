@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-"""Sim-Auto TF → TF-dCM → joint SF-DMD with explicit captured MADS inputs.
+"""Sim-Auto TF → TF-dCM → joint SF-DMD with explicit captured multiview inputs.
 
-The local adapter never resolves a remote catalog. A complete MADS export can
+The local adapter never resolves a remote catalog. A complete multiview export can
 use the same data contract; a 100-sample QA bundle is not the original corpus.
 """
 
@@ -18,20 +18,23 @@ from cosmos_framework.callbacks.sim_auto_phase_metrics import PhaseMetrics
 from cosmos_framework.callbacks.wall_clock_checkpoint import WallClockCheckpoint
 from cosmos_framework.configs.base.defaults.reasoner import Cosmos3NanoReasoner_VLM_GCP_Config_0517
 from cosmos_framework.configs.simulation.common.auto_rigs import RIG_CATALOGS
-from cosmos_framework.data.generator.local_simulation.dataloader import (
-    LocalSimulationDataLoader,
-    LocalSimulationJointDataLoader,
-)
 from cosmos_framework.data.generator.local_simulation.dataset import LocalSimulationDataset
-from cosmos_framework.data.generator.local_simulation.resume import LocalSimulationResumeCallback
 from cosmos_framework.data.generator.multiview.multiview_data_source import (
     MADS_CAMERAS,
     MADS_V1_400_ALL_CAPTION_KEY_MAPPING,
     MADS_V1_CONTROL_KEY_MAPPING,
 )
-from cosmos_framework.model.generator.distillation.self_forcing_dmd_joint import JointSelfForcingDMDModel
-from cosmos_framework.model.generator.sim_auto_models import SimAutoTeacherForcingDCMModel
-from cosmos_framework.model.generator.tokenizers.lidar.lidar_tokenizer_v1 import LidarTokenizerV1Interface
+from cosmos_framework.datasets.generator.local_simulation.dataloader import (
+    LocalSimulationDataLoader,
+    LocalSimulationJointDataLoader,
+)
+from cosmos_framework.datasets.generator.local_simulation.resume import LocalSimulationResumeCallback
+from cosmos_framework.runtime.manifests.lidar_tokenizer_v1 import LidarTokenizerV1Interface
+from cosmos_framework.trainer.pipelines.interactive.self_forcing_dmd_joint import (
+    JointSelfForcingDMDExecutor,
+    JointSelfForcingDMDPipeline,
+)
+from cosmos_framework.trainer.pipelines.interactive.sim_auto_models import SimAutoTeacherForcingDCMExecutor
 from cosmos_framework.utils.lazy_config import LazyCall as L
 from cosmos_framework.utils.lazy_config import LazyDict
 
@@ -185,28 +188,25 @@ def make_auto_experiment(stage: int) -> LazyDict:
         state_t=300,
         action_gen=False,
         sound_gen=False,
-        correct_cp_gradients=True,
         exclude_reasoner_weights_from_checkpoint=False,
         grad_clip=stage == 3,
         max_num_tokens_after_packing=1_600_000,
         causal_training_strategy="teacher_forcing_dcm" if stage == 2 else "teacher_forcing",
         teacher_forcing_detach_clean_kv=False,
         teacher_forcing_frames_per_chunk=3,
-        teacher_forcing_kv_implementation="multiview_maskless_kv",
+        teacher_forcing_kv_implementation="multiview_flex_kv",
         teacher_forcing_replay_policy=dict(
             control_visibility="causal",
             controls_read_strict_past_clean_rgb=True,
             clean_pass_causality="chunk",
             multiview_attention_scope="decomposed",
             decomposed_temporal_window_seconds=0.4,
-            deduplicate_cross_view=True,
         ),
         multiview_attention=dict(
             backend="maskless",
             mask=dict(
                 attention_scope="decomposed",
-                cross_view_temporal_window=dict(bounds=[-0.4, 0.0], includes_first_frame=False),
-                control_attends_sensor=True,
+                cross_view=dict(temporal_window_bounds=[-0.4, 0.0], attends_first_frame=False),
             ),
         ),
         diffusion_expert_config=dict(
@@ -235,7 +235,7 @@ def make_auto_experiment(stage: int) -> LazyDict:
             fsdp_reduce_dtype="bfloat16",
         ),
         activation_checkpointing=dict(mode="full"),
-        compile=dict(enabled=stage != 3, mark_unbacked=False),
+        compile=dict(enabled=stage != 3),
         ema=dict(enabled=True, rate=0.1, iteration_shift=0),
         tokenizer=dict(
             bucket_name="",
@@ -316,7 +316,7 @@ def make_auto_experiment(stage: int) -> LazyDict:
             loss_scale_sid=1.0,
             loss_scale_fake_score=1.0,
             student_update_freq=6,
-            fake_score_compile=dict(enabled=True, mark_unbacked=False),
+            fake_score_compile=dict(enabled=True),
             vlm_config_teacher=copy.deepcopy(Cosmos3NanoReasoner_VLM_GCP_Config_0517),
             vlm_config_fake_score=copy.deepcopy(Cosmos3NanoReasoner_VLM_GCP_Config_0517),
         )
@@ -354,9 +354,10 @@ def make_auto_experiment(stage: int) -> LazyDict:
         flags={"allow_objects": True},
     )
     if stage == 2:
-        experiment["model"]["_target_"] = SimAutoTeacherForcingDCMModel
+        experiment["executor"] = dict(_target_=SimAutoTeacherForcingDCMExecutor)
     elif stage == 3:
-        experiment["model"]["_target_"] = JointSelfForcingDMDModel
+        experiment["model"]["_target_"] = JointSelfForcingDMDPipeline
+        experiment["executor"] = dict(_target_=JointSelfForcingDMDExecutor)
         experiment["trainer"]["callbacks"]["dmd2_parity"] = L(PhaseMetrics)(
             output_path="${oc.env:IMAGINAIRE_OUTPUT_ROOT}/${job.project}/${job.group}/${job.name}/phase_metrics.jsonl"
         )

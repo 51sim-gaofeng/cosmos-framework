@@ -14,6 +14,7 @@ authors = [
 description = "Cosmos-Framework: Cosmos3 World Foundation Model (WFM)"
 requires-python = ">=3.10,<3.14"
 license = {text = "OpenMDW-1.1 AND Apache-2.0"}
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES", "ATTRIBUTIONS.md"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: GPU :: NVIDIA CUDA",
@@ -30,7 +31,7 @@ dependencies = [
   # PyAV 18 preserves causal Transfer decode parity and requires Python >=3.11.
   # Python 3.10 remains available for other runtimes; causal Transfer rejects it.
   # hr_lr_degradation/codec.py calls VideoFrame.reformat(threads=...), added in PyAV 17;
-  # PyAV 18 (Python >=3.11) matches the imaginaire4 images the shared code is developed on.
+  # PyAV 18 (Python >=3.11) matches the container images the shared code is developed on.
   "av>=17,<18; python_version < '3.11'",
   "av>=18,<19; python_version >= '3.11'",
   "cattrs",
@@ -51,6 +52,7 @@ dependencies = [
   "qwen-vl-utils",
   "requests",
   "scipy",
+  "soundfile",
   "termcolor",
   "transformers>=4.57.1,<5.0.0",
   "tyro",
@@ -59,8 +61,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-automl = ["nvidia-automl-core==1.0.0.dev0"]
-automl-prompts = ["nvidia-automl-core[prompts]==1.0.0.dev0"]
+automl = ["nvidia-automl-core==0.1.0"]
+automl-prompts = ["nvidia-automl-core==0.1.0", "gepa==0.1.2"]
+quantization = ["datasets", "nvidia-modelopt==0.44.0"]
 reasoner-eval = [
   "attrs",
   "evaluate",
@@ -96,7 +99,6 @@ train = [
   "botocore",
   "datasets",
   "dists-pytorch",
-  "einx",
   "fastparquet",
   "flask",
   "flopth",
@@ -108,7 +110,6 @@ train = [
   "imagecodecs",
   "ipycanvas",
   "ipyevents",
-  "jupyter-compare-view",
   "jupyterlab",
   "kornia",
   "lerobot",
@@ -133,10 +134,8 @@ train = [
   "parse",
   "peft",
   "pillow>=12.2.0",
-  "plyfile",
   "polars",
   "polyscope",
-  "psycopg2-binary",
   "py3nvml",
   "pycocotools",
   "pydispatcher",
@@ -153,7 +152,6 @@ train = [
   "semver",
   "setuptools",
   "slangtorch",
-  "soundfile",
   "tensorstore",
   "tiktoken",
   "timm",
@@ -189,8 +187,9 @@ dev = [
   "ruff==0.12.7",
   "uv",
 ]
-vllm = [
-  "vllm==0.19.1",
+# Keep the default at Torch 2.10 when uv resolves all groups together.
+# This group only guides resolution. Select a CUDA group for training.
+torch210 = [
   "torch==2.10.0",
 ]
 # Match nvcr.io/nvidia/pytorch:25.11-py3: https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/rel-26-01.html
@@ -225,12 +224,13 @@ cu128 = [
 cu128-train = [
   {include-group = "cu128"},
   "torchao==0.16.0+cu128; platform_machine == 'x86_64'", # https://github.com/pytorch/ao/issues/2919
+  "torchao==0.16.0+cpu; platform_machine == 'aarch64'", # pure-Python wheel; enough for ModelOpt FP8 checkpoints
   "transformer-engine==2.12.0+cu128.torch210",
   "triton==3.6.0",
 ]
 # Match nvcr.io/nvidia/pytorch:25.11-py3: https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/rel-25-11.html
 cu130 = [
-  # Match imaginaire4's FA4 installation on both x86_64 and aarch64.
+  # Match the upstream FA4 installation on both x86_64 and aarch64.
   "flash-attn-4[cu13]==4.0.0b24",
   "flash-attn-3-nv==1.0.3+cu130.torch210; platform_machine == 'x86_64'",
   "flash-attn==2.7.4.post1+cu130.torch210; platform_machine == 'x86_64'",
@@ -262,6 +262,7 @@ cu130 = [
 cu130-train = [
   {include-group = "cu130"},
   "torchao==0.16.0+cu130; platform_machine == 'x86_64'", # https://github.com/pytorch/ao/issues/2919
+  "torchao==0.16.0+cpu; platform_machine == 'aarch64'", # pure-Python wheel; enough for ModelOpt FP8 checkpoints
   "transformer-engine==2.12.0+cu130.torch210",
   "triton==3.6.0",
 ]
@@ -304,6 +305,7 @@ cu130-torch213 = [
 cu130-torch213-train = [
   {include-group = "cu130-torch213"},
   "torchao==0.17.0+cu130; platform_machine == 'x86_64'", # 0.18.0+cu130 not published; no aarch64 build; https://github.com/pytorch/ao/issues/2919
+  "torchao==0.17.0+cpu; platform_machine == 'aarch64'", # pure-Python wheel; enough for ModelOpt FP8 checkpoints
   "transformer-engine==2.12.0+cu130.torch210", # TODO: torch213 build
   "triton==3.7.1", # torch==2.13.0+cu130 pins triton==3.7.1
 ]
@@ -316,7 +318,8 @@ cu130-torch213-train = [
 libero = [
   "bddl",
   "cloudpickle",
-  "draccus",
+  # 0.11.6 removes the pyyaml-include dependency.
+  "draccus==0.11.6",
   "easydict",
   "gym",
   "imageio[ffmpeg]",
@@ -349,12 +352,12 @@ repository = "https://github.com/NVIDIA/cosmos-framework"
 # Keep the locked `uv` runtime dependency equal to it: the Posttrain guide
 # activates this project's venv, whose `uv` then runs that sync.
 required-version = "==0.11.29"
-constraint-dependencies = ["pydantic-extra-types==2.11.1", "uv==0.11.29"]
-# Development delivery of the optional AutoML engine is by independently built
-# local wheel, not an index. Keep its published extra requirements above intact,
-# but leave that engine out of the repository's uv-managed environment. Install
-# the supplied wheel explicitly after sync; use uv run --no-sync for AutoML.
-# Remove this exception once the core has an approved distribution location.
+constraint-dependencies = ["uv==0.11.29"]
+# Install the optional AutoML engine from tao-automl/main (or an explicitly
+# selected development branch) after sync; see docs/automl.md. Keep ordinary
+# Framework setup independent of that source installation. The extras above
+# still enforce package compatibility. Use uv run --no-sync after installing
+# the core so exact sync does not remove the selected source build.
 exclude-dependencies = ["nvidia-automl-core"]
 conflicts = [
   # Bimanual FK training and the LIBERO simulator require separate MuJoCo runtimes.
@@ -367,11 +370,8 @@ conflicts = [
     {group = "cu130-torch213"},
     {group = "cu130-torch213-train"},
   ],
-  # vllm pins torch==2.10.0, which is satisfied by the cu128/cu130 torch 2.10.0
-  # local builds, so vllm may combine with those. It is incompatible only with
-  # the torch 2.13.0 groups; keep those mutually exclusive with vllm.
   [
-    {group = "vllm"},
+    {group = "torch210"},
     {group = "cu130-torch213"},
     {group = "cu130-torch213-train"},
   ],
@@ -404,7 +404,7 @@ cu130-torch213-train = {requires-python = "==3.13.*"}
 [tool.uv.sources]
 flash-attn = { index = "cosmos"}
 flash-attn-3-nv = { index = "cosmos" }
-lerobot = { git = "https://github.com/mli0603/lerobot.git" }
+lerobot = { git = "https://github.com/huggingface/lerobot.git", rev = "1a4316c6845330bc552fb982dbc44bdb4f66f2f1" }
 megatron-core = { git = "https://github.com/NVIDIA/Megatron-LM.git", rev = "de56227" }
 natten = { index = "cosmos"}
 torch = { index = "pytorch"}
@@ -432,8 +432,6 @@ explicit = true
 
 [tool.uv.audit]
 ignore = [
-  # diskcache: No known fix
-  "GHSA-w8v5-vhqr-4h9v",
   # transformers: Upgrade to >=5
   "GHSA-69w3-r845-3855",
   "PYSEC-2025-217",
@@ -441,9 +439,6 @@ ignore = [
   "GHSA-7g5w-pq96-8c5w",
   # torch, no fix
   "PYSEC-2026-139",
-  # Need vllm 0.20
-  "GHSA-83vm-p52w-f9pw",
-  "GHSA-hpv8-x276-m59f"
 ]
 
 [tool.hatch.build.targets.sdist]

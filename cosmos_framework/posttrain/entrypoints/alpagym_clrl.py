@@ -6,25 +6,25 @@ Scope is bounded to what that launcher did — stand up the trainer and rollout 
 the RL loop. AlpaGym keeps everything around it: its host CLI, the AlpaSim wizard bring-up, the
 endpoint registry, and the Slurm `srun` wrapping. Only the command that step launches changes.
 
-TOPOLOGY (design §3). The two meshes are TRANSPOSED — policy `(1, gpus)` FSDP, rollout
+TOPOLOGY. The two meshes are TRANSPOSED — policy `(1, gpus)` FSDP, rollout
 `(gpus, 1)` independent engines — because AlpaGym's rollout is an HF model behind an
 InferenceEngine and does not tensor-parallel shard, while its trainer needs FSDP.
 
-`entrypoints/grpo.py::declare_wgs` now takes `shapes` (`grid.shapes`, §8.2) and would express
+`entrypoints/grpo.py::declare_wgs` now takes `shapes` (`grid.shapes`) and would express
 exactly this pair, so the shapes are no longer the reason to keep a separate declaration. What
 still differs is `data`: that entry derives every experience role at `(R_rollout, 1)`, while this
 recipe's scene source is smaller than `gpus` and `DatasetEnv` rejects sharding it, so `data` stays
 single-cell and rides the registered `("rollout","generate","prompts")` split instead. Reusing that
 function is a real option once the scene source is large enough to shard.
 
-Sharding the policy is a REQUIREMENT, not a tuning choice: measured on cw-dfw, an unsharded
+Sharding the policy is a REQUIREMENT, not a tuning choice: as measured, an unsharded
 trainer is 54.62 GiB and does not fit beside the rollout's 20.64 GiB on one 80 GiB card.
 
 CONFIG. This entry reads AlpaGym's already-resolved run config (`alpagym_host.config.
-load_run_config`), the same file `cosmos/entrypoint.py` reads today — it does NOT go through i4's
+load_run_config`), the same file `cosmos/entrypoint.py` reads today — it does NOT go through the framework's
 config root. That root needs `multi-storage-client`, which moves protobuf 4.25.9 → 7.35.1 in
 AlpaGym's venv, under a link where AlpaGym exchanges protobuf messages with the simulator on every
-one of an episode's 22 ticks. Migrating the config surface is milestone 2 (design §12).
+one of an episode's 22 ticks. Migrating the config surface is milestone 2.
 """
 
 from __future__ import annotations
@@ -94,9 +94,13 @@ class EntryConfig:
     # iteration count and the trainer's grad_accum -- they MUST agree (see `loop`).
     ticks_per_episode: int
     # "colocated" (default) or "disaggregated" — see `declare_wgs` and `run`. The word is the
-    # framework's, normative on the GPU axis (DESIGN §4.0): it says whether policy and rollout
+    # framework's, normative on the GPU axis: it says whether policy and rollout
     # occupy the SAME physical GPUs, not how the processes are packed.
     placement: GpuPlacement = "colocated"
+    # Which causal-policy execution engine drives the learner: posttrain's own (default) or the embedded
+    # cosmos_framework Trainer (`roles/trainer/factory.py::causal_trainer_type`). Everything else about the
+    # learner -- model, optimizer, objective, checkpoint layout, weight sync -- is the same either way.
+    trainer_backend: str = "posttrain"
 
 
 def declare_wgs(gpus: int, placement: str = "colocated") -> dict[str, WorkerGroup]:
@@ -159,7 +163,7 @@ def declare_wgs(gpus: int, placement: str = "colocated") -> dict[str, WorkerGrou
         # The fan-in to the single FSDP replica does not disappear — the meshes are transposed, so it
         # cannot — but it lands on the ONE edge the registry already covers. Ranks stay 1: a
         # multi-rank producer behind a Sharded edge is rejected, its mirrored lanes double-counting
-        # as producer units (spec 2026-07-22 §2.2).
+        # as producer units.
         return {"replicas": width, "ranks": 1}
 
     return {name: getattr(role_factory, kind)(name, **_shape(name)) for name, kind in ROLE_SPECS}
@@ -169,7 +173,7 @@ class EpisodeScorer:
     """The `rm` role: score whole episodes, then emit one trajectory per drive tick.
 
     AlpaSim already writes the episode reward onto the trajectory, so this is the env-native
-    placement contract from DESIGN 1.5 rather than an online `RewardProvider`. It runs the configured
+    placement contract rather than an online `RewardProvider`. It runs the configured
     whole-group annotators transactionally, preserving the simulator's reward terms and final value,
     then splits each episode for replay.
 
@@ -277,7 +281,11 @@ class EpisodeScorer:
 
 
 def make_setup(
-    resolved_config_path: str, project_root: str, roles: tuple[str, ...], updates_per_step: int = 1
+    resolved_config_path: str,
+    project_root: str,
+    roles: tuple[str, ...],
+    updates_per_step: int = 1,
+    trainer_backend: str = "posttrain",
 ) -> Callable[[], dict]:
     """Build a closure that constructs ONLY `roles`, inside whichever actor it lands in.
 
@@ -381,17 +389,18 @@ def make_setup(
         if "replay" in roles:
             out["replay"] = ExperienceBuffer()
         if "policy" in roles:
-            out["policy"] = _build_trainer(run_config, updates_per_step)
+            out["policy"] = _build_trainer(run_config, updates_per_step, trainer_backend)
         return out
 
     return _setup
 
 
-def _build_trainer(run_config: Any, updates_per_step: int) -> Any:
+def _build_trainer(run_config: Any, updates_per_step: int, trainer_backend: str = "posttrain") -> Any:
     """Assemble the learner: AlpaGym's policy model + RL optimizer + AlpaGym's replay objective,
-    driven by posttrain's `LLMTrainer` engine.
+    driven by the selected causal-policy engine (posttrain's `LLMTrainer`, or the embedded
+    cosmos_framework Trainer behind the same role surface; `causal_trainer_type`).
 
-    `LLMTrainer` is model-agnostic — it calls `objective(model, batch)` and never inspects the
+    Both engines are model-agnostic — they call `objective(model, batch)` and never inspect the
     result — which is exactly why AlpaGym's forward contract can live in the objective and the
     ~450 lines of cosmos-rl trainer plumbing are replaced rather than ported.
     """
@@ -403,7 +412,7 @@ def _build_trainer(run_config: Any, updates_per_step: int) -> Any:
     from alpagym_runtime.posttrain.objective import make_alpagym_objective
 
     from cosmos_framework.posttrain.config.build import build_lr_scheduler
-    from cosmos_framework.posttrain.roles.trainer import LLMTrainer
+    from cosmos_framework.posttrain.roles.trainer.factory import causal_trainer_type
 
     grpo = run_config.cosmos.train.train_policy
     bundle = get_policy_bundle(run_config.policy.model.kind)
@@ -417,7 +426,7 @@ def _build_trainer(run_config: Any, updates_per_step: int) -> Any:
     # FSDP width comes from the RANK mesh, not the replica count. This policy is declared
     # (replicas=1, ranks=gpus): `replica_coords()` would report (0, 1) and silently skip the FSDP
     # wrap entirely, loading the whole 54.62 GiB model on one card. The per-replica rendezvous
-    # group the grid stands up is the right source -- the same one `grpo.py::build_rollout` reads
+    # group the grid stands up is the right source -- the same one `online_rollout.py::build_inprocess_rollout` reads
     # for its TP width.
     world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
     model.setup(world_size=world_size)
@@ -461,7 +470,7 @@ def _build_trainer(run_config: Any, updates_per_step: int) -> Any:
         kl_beta=float(grpo.kl_beta),
         reference_reset_interval=int(grpo.reference_reset_interval),
     )
-    return LLMTrainer(
+    return causal_trainer_type(trainer_backend)(
         model=model,
         objective=objective,
         optimizer=optimizer,
@@ -546,8 +555,8 @@ def loop(units: dict, config: EntryConfig) -> dict:
     updates_per_step = _updates_per_step(config)
     # Reporting is a control-plane concern and the loop is its single writer, fed the metrics the
     # trainer already reduced. `ConsoleReporter` is constructed directly rather than through
-    # `make_reporters`, which reads `config.job.wandb_mode` off an i4 config this entry does not
-    # have; the W&B channel comes with the config migration (milestone 2).
+    # `make_reporters`, which reads `config.job.wandb_mode` off a framework experiment config this entry
+    # does not have; the W&B channel comes with the config migration (milestone 2).
     reporters = [
         ConsoleReporter(
             total_steps=config.steps,
@@ -569,7 +578,7 @@ def loop(units: dict, config: EntryConfig) -> dict:
             ),
         )
     ]
-    # `make_reporters` reads `config.job.wandb_mode` off an i4 config this entry does not have, so
+    # `make_reporters` reads `config.job.wandb_mode` off a framework experiment config this entry does not have, so
     # the list is built here; the W&B channel comes with the config migration.
     failed_reporters: set[int] = set()
     start_best_effort(reporters, failed_reporters=failed_reporters)
@@ -647,10 +656,10 @@ def loop(units: dict, config: EntryConfig) -> dict:
                         # This loop's advantage is ONE value broadcast across an episode's 22
                         # steps, so the canonical sort would hand the optimizer eleven consecutive
                         # updates that all push it the same way. cosmos-rl reshuffles its pool
-                        # before every pass; `select_chunk` does it here on request. Off by
-                        # default there because an entry whose items each carry their own
-                        # advantage has no such run to break up.
-                        shuffle=True,
+                        # before every pass; `select_chunk` does it here on request
+                        # (`train_order="episode_shuffle"`). Not the default there because an entry
+                        # whose items each carry their own advantage has no such run to break up.
+                        train_order="episode_shuffle",
                     )
                 )
             )
@@ -711,7 +720,7 @@ def loop(units: dict, config: EntryConfig) -> dict:
                 f"{trainer_iteration} -- the rollout would sample from stale weights"
             )
         # The version rides in the metrics dict, not a separate line: it is the staleness signal
-        # (DESIGN 1.4), so the channel that carries metrics to the console -- and to W&B once that
+        # , so the channel that carries metrics to the console -- and to W&B once that
         # is wired -- is the one that should carry it.
         # `emit_metric_frame`, not a bare `report`: it converges a schema rejection across ranks
         # (one rank raising while the others carry on hangs the next collective) and isolates a
@@ -750,8 +759,10 @@ def run(config: EntryConfig) -> dict:
         bind_device_groups,
         trainer_experience_device_groups,
     )
+    from cosmos_framework.posttrain.roles.trainer.factory import causal_trainer_type
 
     gpu_placement = normalize_gpu_placement(config.placement, field_name="placement")
+    causal_trainer_type(config.trainer_backend)  # refuse an unknown engine before any actor is placed
     wgs = declare_wgs(config.gpus, gpu_placement)
     disaggregated = gpu_placement == "disaggregated"
     updates_per_step = _updates_per_step(config)
@@ -769,6 +780,7 @@ def run(config: EntryConfig) -> dict:
             # The SAME expression the loop draws with, so the trainer's collected-batch
             # clock and the loop's chunking cannot disagree about how long a batch is.
             updates_per_step=updates_per_step,
+            trainer_backend=config.trainer_backend,
         ),
         name="alpagym_learner",
     )
@@ -794,8 +806,8 @@ def run(config: EntryConfig) -> dict:
     return loop(wgs, config)
 
 
-def main() -> None:
-    """CLI. AlpaGym's host CLI invokes this in place of `cosmos_rl.launcher.launch_all`."""
+def build_parser() -> argparse.ArgumentParser:
+    """The entry's CLI, kept separate from `main` so its surface can be tested without a run."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--resolved-config", required=True, help="AlpaGym's resolved_config.yaml")
     parser.add_argument("--gpus", type=int, required=True, help="GPUs for the cosmos half")
@@ -809,7 +821,19 @@ def main() -> None:
         "disaggregated: trainer and rollout split the GPUs in half (NIXL weight edge), the layout "
         "cosmos-rl ran.",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--trainer-backend",
+        choices=("posttrain", "framework"),
+        default="posttrain",
+        help="learner execution engine: posttrain's own trainer (default) or the embedded cosmos_framework "
+        "Trainer; same model, optimizer, objective, checkpoints and weight sync either way.",
+    )
+    return parser
+
+
+def main() -> None:
+    """CLI. AlpaGym's host CLI invokes this in place of `cosmos_rl.launcher.launch_all`."""
+    args = build_parser().parse_args()
 
     # Configure logging FIRST. Without a handler every `logger.info` in this entry, in the AlpaGym
     # bodies and in the model wrapper is silently dropped, leaving stack traces as the only
@@ -872,6 +896,7 @@ def main() -> None:
             group_size=args.group_size,
             ticks_per_episode=ticks_per_episode,
             placement=normalize_gpu_placement(args.placement, field_name="--placement"),
+            trainer_backend=args.trainer_backend,
         )
     )
 

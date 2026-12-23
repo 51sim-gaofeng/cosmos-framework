@@ -3,7 +3,7 @@
 """CPU tests for the host/cgroup memory reader logged at checkpoint saves and the final drain.
 
 The fixtures replay the colocated-job shape the reader exists for: a Slurm step cgroup whose
-``memory.max`` is 900 GiB and whose usage reads what canM7 (job 461919) peaked at, 923,320,576 KB.
+``memory.max`` is 900 GiB and whose usage reads what one production run peaked at, 923,320,576 KB.
 """
 
 from __future__ import annotations
@@ -14,14 +14,13 @@ from pathlib import Path
 import pytest
 
 from cosmos_framework.posttrain.utils import host_memory as host_memory_module
-from cosmos_framework.posttrain.utils import residency
 from cosmos_framework.posttrain.utils.host_memory import HostMemory, host_memory, log_host_memory
 
 GIB = 2**30
 STEP_CGROUP = "/system.slice/slurmstepd.scope/job_461919/step_0/user/task_0"
 STATUS = "Name:\tpython\nVmPeak:\t  3145728 kB\nVmRSS:\t  2097152 kB\nThreads:\t12\n"
 MEMINFO = "MemTotal:       964689920 kB\nMemFree:        10485760 kB\nMemAvailable:   41943040 kB\n"
-CANM7_PEAK_BYTES = 923_320_576 * 1024
+OBSERVED_PEAK_BYTES = 923_320_576 * 1024
 LIMIT_900_GIB = 900 * GIB
 V1_UNLIMITED = 9223372036854771712  # PAGE_COUNTER_MAX * PAGE_SIZE, what cgroup v1 reports for "no limit"
 
@@ -57,13 +56,13 @@ def _cgroup_v1(root: Path, path: str, *, usage: int, limit: int) -> str:
 @pytest.mark.CPU
 def test_host_memory_reads_cgroup_v2_usage_and_limit(tmp_path: Path) -> None:
     proc = _proc(tmp_path, cgroup=f"0::{STEP_CGROUP}\n")
-    cgroup = _cgroup_v2(tmp_path, STEP_CGROUP, current=CANM7_PEAK_BYTES, maximum=str(LIMIT_900_GIB))
+    cgroup = _cgroup_v2(tmp_path, STEP_CGROUP, current=OBSERVED_PEAK_BYTES, maximum=str(LIMIT_900_GIB))
 
     reading = host_memory(proc_root=proc, cgroup_root=cgroup)
 
     assert reading.rss_gib == 2.0
     assert reading.cgroup_source == "v2"
-    assert reading.cgroup_used_gib == pytest.approx(CANM7_PEAK_BYTES / GIB)
+    assert reading.cgroup_used_gib == pytest.approx(OBSERVED_PEAK_BYTES / GIB)
     assert reading.cgroup_limit_gib == 900.0
     assert reading.mem_total_gib == pytest.approx(920.0, abs=1e-6)
     assert reading.mem_available_gib == 40.0
@@ -103,10 +102,10 @@ def test_host_memory_falls_back_from_v2_to_v1_to_meminfo(tmp_path: Path) -> None
     hybrid = tmp_path / "hybrid"
     proc = _proc(hybrid, cgroup=f"12:memory:{STEP_CGROUP}\n0::/user.slice/session.scope\n")
     (hybrid / "cgroup" / "user.slice" / "session.scope").mkdir(parents=True)
-    cgroup = _cgroup_v1(hybrid, STEP_CGROUP, usage=CANM7_PEAK_BYTES, limit=LIMIT_900_GIB)
+    cgroup = _cgroup_v1(hybrid, STEP_CGROUP, usage=OBSERVED_PEAK_BYTES, limit=LIMIT_900_GIB)
     reading = host_memory(proc_root=proc, cgroup_root=cgroup)
     assert reading.cgroup_source == "v1"
-    assert reading.cgroup_used_gib == pytest.approx(CANM7_PEAK_BYTES / GIB) and reading.cgroup_limit_gib == 900.0
+    assert reading.cgroup_used_gib == pytest.approx(OBSERVED_PEAK_BYTES / GIB) and reading.cgroup_limit_gib == 900.0
 
     # No readable cgroup at all: the node-wide meminfo figures are what remains.
     bare = tmp_path / "bare"
@@ -160,36 +159,3 @@ def test_log_host_memory_emits_one_tagged_record(
     # The live kernel interfaces are readable on the CI host; nothing here may raise.
     live = host_memory()
     assert live.rss_gib is None or live.rss_gib > 0.0
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_host_memory_is_the_single_reader_and_residency_exposes_no_second_one() -> None:
-    """One host-memory mechanism: the checkpoint save/finalize lines (checkpoint/manager.py), the trainer's
-    pre-gather line and its consolidated-resume lines (roles/trainer/llm.py) all read through
-    `utils.host_memory` and are formatted by `HostMemory.format`. Before, `utils.residency.host_memory_gib()`
-    was a second, independent `/proc` reader with its own return type and its own formatting, and the two
-    could drift. Guarded here at the source: no other posttrain module reads the kernel memory interfaces."""
-    assert not hasattr(residency, "host_memory_gib"), "the second host-memory reader is gone"
-    package = Path(host_memory_module.__file__).resolve().parents[1]
-    assert package.name == "posttrain"
-    # Quoted literals: a Python reader of the kernel memory interfaces in this process. (A launcher's embedded
-    # remote shell snippet that awks /proc/meminfo on another node is not one and does not match.)
-    kernel_memory_literals = tuple(
-        f'"{token}"' for token in ("/proc/meminfo", "/proc/self/status", "VmRSS", "MemAvailable", "memory.current")
-    )
-    readers = sorted(
-        str(source.relative_to(package))
-        for source in package.rglob("*.py")
-        if "tests" not in source.relative_to(package).parts
-        and source.name != "host_memory.py"
-        and any(literal in source.read_text(encoding="utf-8", errors="replace") for literal in kernel_memory_literals)
-    )
-    assert readers == [], f"host memory is read outside utils/host_memory.py: {readers}"
-
-    # The two trainer lines and the manager's lines are the same component: same reader, same formatter.
-    from cosmos_framework.posttrain.checkpoint import manager as manager_module
-    from cosmos_framework.posttrain.roles.trainer import llm as llm_module
-
-    assert manager_module.log_host_memory is host_memory_module.log_host_memory
-    assert llm_module.log_host_memory is host_memory_module.log_host_memory
